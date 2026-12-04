@@ -7,6 +7,10 @@
 //   按键事件明文: 8B 10 <code> <1=down/0=up> <index>
 //     code: 0x6E 旋钮按下, 0x6F 语音, 0x70 确认, 0x71 取消, 0x72 右转, 0x73 左转（旋钮只有 down）
 //
+// 映射：一个动作可以是多个按键，用空格分隔（如 "cmd+a delete"）。
+//   对按键类控件可额外配置 "<控件>_long"（如 cancel_long），按住超过 long_press_ms 触发；
+//   配了 _long 的键，短按在松开时才发送。
+//
 // 仅打开厂商接口（不需要『输入监控』）。发送按键需要『辅助功能』权限。
 
 import AppKit
@@ -124,7 +128,14 @@ func parseStroke(_ spec: String) -> KeyStroke? {
     return KeyStroke(keyCode: code, flags: flags)
 }
 
-typealias Mapping = [Control: KeyStroke?]
+/// 一个动作 = 依次敲击的若干按键；空数组表示不发送
+typealias Action = [KeyStroke]
+/// 键是控件名或 "<控件名>_long"
+typealias Mapping = [String: Action]
+
+func parseAction(_ spec: String) -> Action {
+    spec.split(separator: " ").compactMap { parseStroke(String($0)) }
+}
 
 let defaultConfigJSON = """
 {
@@ -137,12 +148,13 @@ let defaultConfigJSON = """
     "knob_right": "down",
     "knob_left": "up"
   },
+  "long_press_ms": 600,
   "apps": {
-    "com.anthropic.claudefordesktop": {},
-    "com.apple.Terminal": {},
-    "com.googlecode.iterm2": {},
-    "com.mitchellh.ghostty": {},
-    "dev.warp.Warp-Stable": {}
+    "com.anthropic.claudefordesktop": { "cancel_long": "cmd+a delete" },
+    "com.apple.Terminal": { "cancel_long": "ctrl+e ctrl+u" },
+    "com.googlecode.iterm2": { "cancel_long": "ctrl+e ctrl+u" },
+    "com.mitchellh.ghostty": { "cancel_long": "ctrl+e ctrl+u" },
+    "dev.warp.Warp-Stable": { "cancel_long": "ctrl+e ctrl+u" }
   }
 }
 """
@@ -152,6 +164,7 @@ final class Config {
     private var mtime: Date?
     private(set) var defaults: Mapping = [:]
     private(set) var apps: [String: Mapping] = [:]
+    private(set) var longPress: TimeInterval = 0.6
 
     init(path: URL) { self.path = path; reloadIfNeeded(force: true) }
 
@@ -172,19 +185,23 @@ final class Config {
         func parseMap(_ any: Any?) -> Mapping {
             var out: Mapping = [:]
             guard let d = any as? [String: String] else { return out }
-            for (k, v) in d { if let c = Control(rawValue: k) { out[c] = parseStroke(v) } }
+            for (k, v) in d {
+                let base = k.hasSuffix("_long") ? String(k.dropLast(5)) : k
+                if Control(rawValue: base) != nil { out[k] = parseAction(v) } else { log("配置里无法识别的控件: \(k)") }
+            }
             return out
         }
         defaults = parseMap(obj["default"])
+        if let ms = obj["long_press_ms"] as? Double, ms >= 100 { longPress = ms / 1000 }
         var a: [String: Mapping] = [:]
         if let appsObj = obj["apps"] as? [String: Any] { for (bid, m) in appsObj { a[bid] = parseMap(m) } }
         apps = a
         log("配置已加载（\(apps.count) 个应用专属映射）")
     }
 
-    func stroke(for control: Control, bundleID: String?) -> KeyStroke? {
-        if let bid = bundleID, let m = apps[bid], let entry = m[control] { return entry }
-        return defaults[control] ?? nil
+    func action(for key: String, bundleID: String?) -> Action? {
+        if let bid = bundleID, let m = apps[bid], let entry = m[key] { return entry }
+        return defaults[key]
     }
 }
 
@@ -202,6 +219,13 @@ func post(_ s: KeyStroke, down: Bool) {
     ev.post(tap: .cghidEventTap)
 }
 
+func tap(_ a: Action) {
+    for (i, s) in a.enumerated() {
+        if i > 0 { usleep(8000) }
+        post(s, down: true); post(s, down: false)
+    }
+}
+
 // MARK: - HID
 
 let configURL = FileManager.default.homeDirectoryForCurrentUser
@@ -211,6 +235,9 @@ var devices: [IOHIDDevice] = []
 var inputBuffers: [UnsafeMutablePointer<UInt8>] = []
 /// 按下时用的映射，松开时用同一个（避免按住期间切换应用导致按键卡住）
 var heldStrokes: [Control: KeyStroke] = [:]
+/// 配了 _long 的键：按下后等待判断长短按
+struct Pending { let short: Action; let long: Action; let timer: Timer; var fired = false }
+var pending: [Control: Pending] = [:]
 
 func handle(plain p: [UInt8]) {
     guard p.count >= 5, p[0] == 0x8B, p[1] == 0x10, let control = Control.from(code: p[2]) else {
@@ -224,12 +251,29 @@ func handle(plain p: [UInt8]) {
     switch control {
     case .knobLeft, .knobRight:
         config.reloadIfNeeded()
-        if let s = config.stroke(for: control, bundleID: bundleID) { post(s, down: true); post(s, down: false) }
+        if let a = config.action(for: control.rawValue, bundleID: bundleID) { tap(a) }
     default:
         if isDown {
             config.reloadIfNeeded()
-            if let old = heldStrokes[control] { post(old, down: false) }
-            if let s = config.stroke(for: control, bundleID: bundleID) { heldStrokes[control] = s; post(s, down: true) }
+            if let old = heldStrokes.removeValue(forKey: control) { post(old, down: false) }
+            pending.removeValue(forKey: control)?.timer.invalidate()
+            let short = config.action(for: control.rawValue, bundleID: bundleID) ?? []
+            if let long = config.action(for: control.rawValue + "_long", bundleID: bundleID), !long.isEmpty {
+                let t = Timer.scheduledTimer(withTimeInterval: config.longPress, repeats: false) { _ in
+                    guard var p = pending[control], !p.fired else { return }
+                    p.fired = true; pending[control] = p
+                    if verbose { log("\(control.rawValue) 长按") }
+                    tap(p.long)
+                }
+                pending[control] = Pending(short: short, long: long, timer: t)
+            } else if short.count == 1 {
+                heldStrokes[control] = short[0]; post(short[0], down: true)
+            } else {
+                tap(short)
+            }
+        } else if let p = pending.removeValue(forKey: control) {
+            p.timer.invalidate()
+            if !p.fired { tap(p.short) }
         } else if let s = heldStrokes.removeValue(forKey: control) {
             post(s, down: false)
         }

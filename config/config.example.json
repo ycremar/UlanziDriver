@@ -1,5 +1,5 @@
 {
-  "_说明": "按前台应用的 bundle id 选择映射；找不到就用 default。按键写法：return / escape / up / down / shift+tab / cmd+v / f20 / none",
+  "_说明": "按前台应用的 bundle id 选择映射；找不到就用 default。按键写法：return / escape / shift+tab / cmd+v / none；多个按键用空格分隔，如 \"cmd+a delete\"。<控件>_long = 长按动作",
   "default": {
     "voice": "ctrl+alt+cmd+d",
     "confirm": "return",
@@ -8,11 +8,22 @@
     "knob_right": "down",
     "knob_left": "up"
   },
+  "long_press_ms": 600,
   "apps": {
-    "com.anthropic.claudefordesktop": {},
-    "com.apple.Terminal": {},
-    "com.googlecode.iterm2": {},
-    "com.mitchellh.ghostty": {},
-    "dev.warp.Warp-Stable": {}
+    "com.anthropic.claudefordesktop": {
+      "cancel_long": "cmd+a delete"
+    },
+    "com.apple.Terminal": {
+      "cancel_long": "ctrl+e ctrl+u"
+    },
+    "com.googlecode.iterm2": {
+      "cancel_long": "ctrl+e ctrl+u"
+    },
+    "com.mitchellh.ghostty": {
+      "cancel_long": "ctrl+e ctrl+u"
+    },
+    "dev.warp.Warp-Stable": {
+      "cancel_long": "ctrl+e ctrl+u"
+    }
   }
 }

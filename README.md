@@ -15,7 +15,8 @@ Ulanzi VibeKey 是一个 AI 语音输入小键盘：1 个旋钮 + 3 个键（语
 | VibeKey | 发送 |
 |---|---|
 | 确认 | Return |
-| 取消 | Esc |
+| 取消（短按） | Esc |
+| 取消（长按 ≥0.6 秒） | 清空输入框：Claude App 里发 ⌘A ⌫，终端里发 ⌃E ⌃U |
 | 旋钮右转 / 左转 | ↓ / ↑ |
 | 旋钮按下 | Shift+Tab（Claude Code 里用来切换模式） |
 | 语音 | ⌃⌥⌘D（配合系统听写，见下文） |
@@ -63,6 +64,8 @@ launchctl kickstart -k gui/$(id -u)/com.local.vibekeyd
    系统设置的录制框不接受单独的 F 键，所以用这个组合。
 3. 之后按一下语音键开始说话，再按一下（或停顿一会儿）结束。
 
+说错了想重来：**长按取消**清空输入框。
+
 小贴士：要**等听写的麦克风图标消失后**再按确认。听写还没结束就回车，开着中文输入法时偶尔会让文字重复输入一次。
 
 想换成别的方案（比如本地 whisper.cpp），把配置里的 `voice` 改成那个方案的快捷键就行。
@@ -74,7 +77,7 @@ launchctl kickstart -k gui/$(id -u)/com.local.vibekeyd
 | 键 | 显示 |
 |---|---|
 | 确认 | 换行 |
-| 取消 | `^[`（只有一个） |
+| 取消 | `^[`（只有一个，松手时出现） |
 | 右转 / 左转 | `^[[B` / `^[[A` |
 | 旋钮按下 | `^[[Z` |
 
@@ -92,9 +95,10 @@ launchctl kickstart -k gui/$(id -u)/com.local.vibekeyd
     "knob_right": "down",
     "knob_left": "up"
   },
+  "long_press_ms": 600,
   "apps": {
-    "com.anthropic.claudefordesktop": {},
-    "com.apple.Terminal": { "knob_press": "none" }
+    "com.anthropic.claudefordesktop": { "cancel_long": "cmd+a delete" },
+    "com.apple.Terminal": { "cancel_long": "ctrl+e ctrl+u", "knob_press": "none" }
   }
 }
 ```
@@ -103,10 +107,14 @@ launchctl kickstart -k gui/$(id -u)/com.local.vibekeyd
 - 写法：`return` `escape` `tab` `space` `up` `down` `left` `right` `pageup` `pagedown` `home` `end`
   `f1`–`f20` `a`–`z` `0`–`9` 和常见符号；修饰键用 `cmd+` `shift+` `ctrl+` `alt+`（`opt+`）`fn+` 组合。
   `none` 表示不发送。
+- 一个动作可以是**多个按键**，用空格分隔，依次发送：`"cmd+a delete"`。
+- **长按**：给 `voice` / `confirm` / `cancel` / `knob_press` 加一个 `<控件>_long` 项（如 `cancel_long`），
+  按住超过 `long_press_ms`（默认 600）就触发它。配了长按的键，短按的动作改成**松手时**发送；
+  没配长按的键还是按下即发、可以按住。
 - 查某个应用的 bundle id：`osascript -e 'id of app "应用名"'`
 - 保存后**下一次按键时**自动重新加载，不用重启。
 
-控件名：`voice` `confirm` `cancel` `knob_press` `knob_right` `knob_left`。
+控件名：`voice` `confirm` `cancel` `knob_press` `knob_right` `knob_left`，以及前四个的 `_long` 版本。
 
 ## 日常使用与维护
 
