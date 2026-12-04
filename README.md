@@ -1,0 +1,163 @@
+# UlanziDriver — 不用 Ulanzi Studio 驱动 VibeKey (AU05)
+
+Ulanzi VibeKey 是一个 AI 语音输入小键盘：1 个旋钮 + 3 个键（语音 / 确认 / 取消），通过 USB-C 接收器连接。
+官方的 Ulanzi Studio 有 600 多 MB。这个仓库用一个约 130 KB 的守护程序 **vibekeyd** 取而代之。
+
+- 每秒向接收器发心跳，解密按键事件（协议见 [docs/PROTOCOL.md](docs/PROTOCOL.md)）
+- 按**前台应用**把按键映射成键盘快捷键，配置文件改完立即生效
+- 语音键可以接 macOS 系统听写（接收器本身就是一个免驱 USB 麦克风）
+- 只需要『辅助功能』权限；不需要『输入监控』，也不录音
+
+> 仅在 macOS 27 / Apple Silicon（Mac mini）上测试过。
+
+## 默认映射
+
+| VibeKey | 发送 |
+|---|---|
+| 确认 | Return |
+| 取消 | Esc |
+| 旋钮右转 / 左转 | ↓ / ↑ |
+| 旋钮按下 | Shift+Tab（Claude Code 里用来切换模式） |
+| 语音 | ⌃⌥⌘D（配合系统听写，见下文） |
+
+## 安装
+
+```bash
+git clone https://github.com/ycremar/UlanziDriver.git
+cd UlanziDriver
+./install.sh
+```
+
+前提：
+
+1. **先退出 Ulanzi Studio**（或者直接卸载它）。它和 vibekeyd 同时运行会互相抢设备。
+2. 有 Swift 编译器。没有的话先运行 `xcode-select --install`。
+
+`install.sh` 会做这些事：
+
+| 内容 | 位置 |
+|---|---|
+| 程序（和源码副本） | `~/Library/Application Support/vibekeyd/` |
+| 开机自启 | `~/Library/LaunchAgents/com.local.vibekeyd.plist`（登录启动，崩溃后 5 秒内自动重启） |
+| 配置（已存在则保留） | `~/.config/vibekey/config.json` |
+| 日志 | `~/Library/Logs/vibekeyd.log` |
+
+### 授予辅助功能权限
+
+首次启动时系统会弹窗。请到 **系统设置 → 隐私与安全性 → 辅助功能**，打开 `vibekeyd`。
+然后重启一次 vibekeyd：
+
+```bash
+launchctl kickstart -k gui/$(id -u)/com.local.vibekeyd
+```
+
+日志里出现「辅助功能权限: 已授予」就表示可以用了。
+
+> ⚠️ **每次重新编译（重新运行 `install.sh`）后，二进制签名都会变化**，macOS 会让旧授权失效。
+> 这时要在辅助功能列表里把 vibekeyd **关掉再打开**（或者用「−」删掉后重新添加），再 kickstart 一次。
+
+### 语音键接系统听写
+
+1. 系统设置 → 键盘 → **听写**：打开；**麦克风来源**选 `AU05`（或"自动"）。
+2. **快捷键** → **自定…** → 在实体键盘上按 **⌃⌥⌘D**（Control+Option+Command+D）。
+   系统设置的录制框不接受单独的 F 键，所以用这个组合。
+3. 之后按一下语音键开始说话，再按一下（或停顿一会儿）结束。
+
+小贴士：要**等听写的麦克风图标消失后**再按确认。听写还没结束就回车，开着中文输入法时偶尔会让文字重复输入一次。
+
+想换成别的方案（比如本地 whisper.cpp），把配置里的 `voice` 改成那个方案的快捷键就行。
+
+## 验证
+
+在「终端」App 里运行 `cat -v`，依次按各个键，应该看到：
+
+| 键 | 显示 |
+|---|---|
+| 确认 | 换行 |
+| 取消 | `^[`（只有一个） |
+| 右转 / 左转 | `^[[B` / `^[[A` |
+| 旋钮按下 | `^[[Z` |
+
+## 配置
+
+`~/.config/vibekey/config.json`（示例见 [config/config.example.json](config/config.example.json)）：
+
+```json
+{
+  "default": {
+    "voice": "ctrl+alt+cmd+d",
+    "confirm": "return",
+    "cancel": "escape",
+    "knob_press": "shift+tab",
+    "knob_right": "down",
+    "knob_left": "up"
+  },
+  "apps": {
+    "com.anthropic.claudefordesktop": {},
+    "com.apple.Terminal": { "knob_press": "none" }
+  }
+}
+```
+
+- 程序会按前台应用的 **bundle id** 查 `apps`，某个键在那里没写，就回退到 `default`。
+- 写法：`return` `escape` `tab` `space` `up` `down` `left` `right` `pageup` `pagedown` `home` `end`
+  `f1`–`f20` `a`–`z` `0`–`9` 和常见符号；修饰键用 `cmd+` `shift+` `ctrl+` `alt+`（`opt+`）`fn+` 组合。
+  `none` 表示不发送。
+- 查某个应用的 bundle id：`osascript -e 'id of app "应用名"'`
+- 保存后**下一次按键时**自动重新加载，不用重启。
+
+控件名：`voice` `confirm` `cancel` `knob_press` `knob_right` `knob_left`。
+
+## 日常使用与维护
+
+```bash
+# 状态
+launchctl print gui/$(id -u)/com.local.vibekeyd | grep -E 'state|pid'
+tail -f ~/Library/Logs/vibekeyd.log
+
+# 重启 / 停止 / 重新启用
+launchctl kickstart -k gui/$(id -u)/com.local.vibekeyd
+launchctl bootout   gui/$(id -u)/com.local.vibekeyd
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.local.vibekeyd.plist
+
+# 调试：前台运行，打印每个按键和前台应用，不真正发送按键
+launchctl bootout gui/$(id -u)/com.local.vibekeyd
+"$HOME/Library/Application Support/vibekeyd/vibekeyd" --dry-run -v
+
+# 卸载（配置保留；加 --purge 一并移到废纸篓）
+./uninstall.sh
+```
+
+命令行参数：`-v` 打印所有报文；`--dry-run` 只打印不发送；`--selftest` 只做 TEA 自检。
+
+### 升级固件
+
+固件升级只能通过 Ulanzi Studio 完成：
+
+1. `launchctl bootout gui/$(id -u)/com.local.vibekeyd`
+2. 从 Ulanzi 官网安装 Studio，完成升级后退出（也可以再卸载）
+3. `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.local.vibekeyd.plist`
+4. 用 `cat -v` 验证。如果失灵，看下面的排查。
+
+### 故障排查
+
+| 现象 | 排查 |
+|---|---|
+| 按键完全没反应 | 看日志：是否「接收器已连接」？Ulanzi Studio 是不是又在运行（`pgrep -x UlanziDeck`）？设备是不是在待机？（按任意键唤醒） |
+| 日志正常但不出字 | 辅助功能权限失效了：在设置里关掉再打开 vibekeyd，然后 kickstart |
+| 某个应用里行为不对 | 用 `--dry-run -v` 看前台 bundle id 和实际发送的键，再调整 `apps` |
+| 固件升级后失灵 | 停掉 vibekeyd，运行 `python3 tools/au05_proto.py 60` 看明文。如果解出来是乱码，说明密钥或协议变了，参考 [docs/PROTOCOL.md](docs/PROTOCOL.md) 重新分析 |
+
+## tools/ 调试脚本
+
+都只依赖系统自带的 Python 3（用 ctypes 调用 IOKit，不需要 pip）。运行前先停掉 vibekeyd。
+
+| 脚本 | 作用 | 权限 |
+|---|---|---|
+| `au05_sniff.py [秒]` | 读两个 HID 接口的输入值（键盘 / 媒体键 / 厂商） | 需要给运行它的终端开『输入监控』 |
+| `au05_raw.py [秒]` | 打印厂商接口的原始密文 | 无 |
+| `au05_proto.py [秒]` | 发心跳并解密，打印按键事件 | 无 |
+
+## 声明
+
+与 Ulanzi 无关，非官方。协议是为了在自己的设备上实现互操作，通过分析官方软件得出的。使用风险自负。

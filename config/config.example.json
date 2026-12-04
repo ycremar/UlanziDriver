@@ -1,0 +1,18 @@
+{
+  "_说明": "按前台应用的 bundle id 选择映射；找不到就用 default。按键写法：return / escape / up / down / shift+tab / cmd+v / f20 / none",
+  "default": {
+    "voice": "ctrl+alt+cmd+d",
+    "confirm": "return",
+    "cancel": "escape",
+    "knob_press": "shift+tab",
+    "knob_right": "down",
+    "knob_left": "up"
+  },
+  "apps": {
+    "com.anthropic.claudefordesktop": {},
+    "com.apple.Terminal": {},
+    "com.googlecode.iterm2": {},
+    "com.mitchellh.ghostty": {},
+    "dev.warp.Warp-Stable": {}
+  }
+}
