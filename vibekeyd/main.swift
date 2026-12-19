@@ -352,7 +352,7 @@ if let i = CommandLine.arguments.firstIndex(of: "--transcribe"), i + 1 < Command
     // 调试：直接识别一个音频文件
     let url = URL(fileURLWithPath: CommandLine.arguments[i + 1])
     let t0 = Date()
-    let text = runWhisper(wav: url, config.whisper).map(cleanTranscript) ?? "(失败)"
+    let text = runWhisper(wav: url, config.whisper).map { applyReplacements(cleanTranscript($0), config.whisper) } ?? "(失败)"
     print(String(format: "[%.2f 秒] ", Date().timeIntervalSince(t0)) + text)
     exit(0)
 }

@@ -12,9 +12,11 @@ struct WhisperSettings {
     var model = NSString(string: "~/Library/Application Support/vibekeyd/models/ggml-large-v3-turbo-q5_0.bin")
         .expandingTildeInPath
     var language = "zh"
-    var prompt = "以下是普通话的句子，可能夹杂英文单词，例如 Claude Code、commit、pull request。请使用简体中文。"
+    var prompt = "以下是普通话的句子，常夹杂英文术语，例如 Claude、Claude Code、Anthropic、ChatGPT、OpenAI、Gemini、GitHub、benchmark、model、latency、token、prompt、agent、API、LLM、fine-tune、embedding、commit、pull request。请使用简体中文。"
     var mic = "AU05"
     var maxSeconds = 120.0
+    /// 识别后的文字替换（不区分大小写、整词匹配，长的先换），用来纠正模型常拼错的词
+    var replace: [(String, String)] = [("Cloud Code", "Claude Code"), ("Claud", "Claude")]
 
     init() {}
     init(_ d: [String: Any]) {
@@ -24,6 +26,9 @@ struct WhisperSettings {
         if let v = d["prompt"] as? String { prompt = v }
         if let v = d["mic"] as? String { mic = v }
         if let v = d["max_seconds"] as? Double, v >= 5 { maxSeconds = v }
+        if let v = d["replace"] as? [String: String] {
+            replace = v.filter { !$0.key.isEmpty }.sorted { $0.key.count > $1.key.count }.map { ($0.key, $0.value) }
+        }
     }
 }
 
@@ -158,6 +163,16 @@ func isCJK(_ c: Character) -> Bool {
 /// 静音时 whisper 常见的「幻觉」句子
 let hallucinations = ["字幕由", "字幕提供", "请不吝点赞", "订阅", "Amara.org", "明镜与点点", "[BLANK_AUDIO]", "(音乐)", "(笑)"]
 
+/// 不区分大小写、按整词替换（前后不能紧挨英文字母，紧挨中文没关系）
+func applyReplacements(_ s: String, _ w: WhisperSettings) -> String {
+    w.replace.reduce(s) { text, r in
+        let pattern = "(?<![A-Za-z])" + NSRegularExpression.escapedPattern(for: r.0) + "(?![A-Za-z])"
+        guard let re = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { return text }
+        return re.stringByReplacingMatches(in: text, range: NSRange(text.startIndex..., in: text),
+                                           withTemplate: NSRegularExpression.escapedTemplate(for: r.1))
+    }
+}
+
 func cleanTranscript(_ raw: String) -> String {
     let lines = raw.split(whereSeparator: \.isNewline)
         .map { $0.trimmingCharacters(in: .whitespaces) }
@@ -261,7 +276,7 @@ final class VoiceController {
             let url = FileManager.default.temporaryDirectory.appendingPathComponent("vibekeyd-\(getpid()).wav")
             try? wavData(s).write(to: url)
             let t0 = Date()
-            let text = runWhisper(wav: url, w).map(cleanTranscript) ?? ""
+            let text = runWhisper(wav: url, w).map { applyReplacements(cleanTranscript($0), w) } ?? ""
             try? FileManager.default.removeItem(at: url)
             let took = Date().timeIntervalSince(t0)
             DispatchQueue.main.async {

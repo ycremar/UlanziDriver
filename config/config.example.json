@@ -13,8 +13,17 @@
   "whisper": {
     "model": "~/Library/Application Support/vibekeyd/models/ggml-large-v3-turbo-q5_0.bin",
     "language": "zh",
-    "prompt": "以下是普通话的句子，可能夹杂英文单词，例如 Claude Code、commit、pull request。请使用简体中文。",
-    "mic": "AU05"
+    "prompt": "以下是普通话的句子，常夹杂英文术语，例如 Claude、Claude Code、Anthropic、ChatGPT、OpenAI、Gemini、GitHub、benchmark、model、latency、token、prompt、agent、API、LLM、fine-tune、embedding、commit、pull request。请使用简体中文。",
+    "mic": "AU05",
+    "replace": {
+      "Cloud Code": "Claude Code",
+      "Claud": "Claude",
+      "Chat GPT": "ChatGPT",
+      "Git Hub": "GitHub",
+      "GitHub": "GitHub",
+      "Germany": "Gemini",
+      "Claude Code": "Claude Code"
+    }
   },
   "apps": {
     "com.anthropic.claudefordesktop": {

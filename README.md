@@ -79,6 +79,8 @@ curl -L -o "$HOME/Library/Application Support/vibekeyd/models/ggml-large-v3-turb
 | 录音中按**取消** | 放弃这段录音 |
 
 提高准确度：把你常说的英文术语、人名、项目名写进配置的 `whisper.prompt`，模型会倾向于这样拼写。
+还拼错的词用 `whisper.replace` 在识别后替换，例如 `{"Cloud Code": "Claude Code", "Chat GPT": "ChatGPT"}`
+（不区分大小写、按整词匹配，`Claud` 不会误伤 `Claude`；如果你从来不说 cloud，也可以加 `"Cloud": "Claude"`）。
 调试：`vibekeyd --transcribe 某个.wav` 直接识别一个文件；日志里有每次的录音时长和识别用时
 （识别出的文字只在 `-v` / `--dry-run` 时写进日志）。
 
@@ -137,7 +139,7 @@ curl -L -o "$HOME/Library/Application Support/vibekeyd/models/ggml-large-v3-turb
   按住超过 `long_press_ms`（默认 600）就触发它。配了长按的键，短按的动作改成**松手时**发送；
   没配长按的键还是按下即发、可以按住。
 - `voice_mode`：`whisper` 本地识别；`keys` 语音键只发 `voice` 里的快捷键。
-- `whisper`：`model` 模型路径、`language`（`zh` / `en` / `auto`）、`prompt` 提示词、`mic` 麦克风名称（包含即可，找不到用系统默认）、`max_seconds` 单次最长录音（默认 120）、`cli` whisper-cli 路径（默认自动找）。
+- `whisper`：`model` 模型路径、`language`（`zh` / `en` / `auto`）、`prompt` 提示词、`mic` 麦克风名称（包含即可，找不到用系统默认）、`max_seconds` 单次最长录音（默认 120）、`replace` 识别后替换表、`cli` whisper-cli 路径（默认自动找）。
 - 查某个应用的 bundle id：`osascript -e 'id of app "应用名"'`
 - 保存后**下一次按键时**自动重新加载，不用重启。
 
