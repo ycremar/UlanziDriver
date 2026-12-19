@@ -17,13 +17,13 @@ struct WhisperSettings {
     var maxSeconds = 120.0
     /// 按住语音键超过这么久再松手，视为「按住说话」（松手结束）；更短的按键都算「点按切换」
     var holdToTalk = 1.5
-    /// 边说边出：停顿超过 pauseMs 就把这一段先识别、粘贴
-    var streaming = true
+    /// 说话时的实时草稿显示在哪：inline = 直接打在输入框里，hud = 屏幕上方的预览框，off = 不显示
+    /// 不管哪种，说完后都会对整段录音重新识别一遍，用准确版替换草稿
+    var live = "inline"
+    var previewInterval = 1.0
+    /// 草稿按停顿分句（停顿超过 pauseMs 的句子定稿为草稿，不再反复识别）
     var pauseMs = 600.0
     var maxSegmentSeconds = 15.0
-    /// 屏幕上方的实时预览框：说话时滚动显示草稿，停顿后准确版粘贴进输入框
-    var preview = true
-    var previewInterval = 1.0
     /// 识别后的文字替换（不区分大小写、整词匹配，长的先换），用来纠正模型常拼错的词
     var replace: [(String, String)] = [("Cloud Code", "Claude Code"), ("Claud", "Claude")]
 
@@ -36,10 +36,9 @@ struct WhisperSettings {
         if let v = d["mic"] as? String { mic = v }
         if let v = d["max_seconds"] as? Double, v >= 5 { maxSeconds = v }
         if let v = d["hold_to_talk_seconds"] as? Double { holdToTalk = v }
-        if let v = d["streaming"] as? Bool { streaming = v }
+        if let v = d["live"] as? String { live = v }
         if let v = d["pause_ms"] as? Double, v >= 200 { pauseMs = v }
         if let v = d["max_segment_seconds"] as? Double, v >= 3 { maxSegmentSeconds = v }
-        if let v = d["preview"] as? Bool { preview = v }
         if let v = d["preview_interval"] as? Double, v >= 0.3 { previewInterval = v }
         if let v = d["replace"] as? [String: String] {
             replace = v.filter { !$0.key.isEmpty }.sorted { $0.key.count > $1.key.count }.map { ($0.key, $0.value) }
@@ -243,6 +242,7 @@ func cleanTranscript(_ raw: String) -> String {
 
 /// 连续多次粘贴时只在第一次保存剪贴板、最后一次之后恢复
 final class ClipboardKeeper {
+    static let shared = ClipboardKeeper()
     private var saved: [NSPasteboardItem]?
     private var restore: DispatchWorkItem?
 
@@ -348,11 +348,58 @@ final class PreviewHUD {
 
 // MARK: - 控制
 
+/// 两段文字拼接：两边都是英文/数字时补一个空格
+func joinText(_ a: String, _ b: String) -> String {
+    if let l = a.last, let f = b.first,
+       l.isASCII && (l.isLetter || l.isNumber), f.isASCII && (f.isLetter || f.isNumber) {
+        return a + " " + b
+    }
+    return a + b
+}
+
+/// 在前台输入框里维护一段「草稿」：只改动和上次不同的尾部（退格 + 粘贴）
+final class InlineDraft {
+    private let clipboard = ClipboardKeeper.shared
+    private(set) var shown = ""
+    private var lastOp = Date.distantPast
+
+    /// 距离上次操作太近时返回 false（剪贴板还没被目标应用读走）
+    var ready: Bool { Date().timeIntervalSince(lastOp) >= 0.15 }
+
+    func show(_ target: String) {
+        let old = Array(shown), new = Array(target)
+        var p = 0
+        while p < old.count && p < new.count && old[p] == new[p] { p += 1 }
+        let del = old.count - p
+        let add = String(new[p...])
+        if del == 0 && add.isEmpty { return }
+        if dryRun {
+            log("  输入框: 删 \(del) 个字，加「\(add)」")
+        } else {
+            for i in 0..<del {
+                if i > 0 && i % 20 == 0 { usleep(2000) }
+                post(KeyStroke(keyCode: 51, flags: []), down: true)
+                post(KeyStroke(keyCode: 51, flags: []), down: false)
+            }
+            if !add.isEmpty {
+                if del > 0 { usleep(15000) }
+                clipboard.paste(add)
+            }
+        }
+        shown = target
+        lastOp = Date()
+    }
+
+    func reset() { shown = "" }
+}
+
+// MARK: - 控制
+
 final class VoiceController {
     let recorder = Recorder()
-    private let clipboard = ClipboardKeeper()
     private let hud = PreviewHUD()
-    /// 串行队列：片段按顺序识别，结果按顺序粘贴
+    private let draft = InlineDraft()
+    /// 串行队列：所有识别排队执行，不同时抢 GPU
     private let work = DispatchQueue(label: "vibekeyd.whisper")
     private var w = WhisperSettings()
     private var downAt = Date()
@@ -368,12 +415,15 @@ final class VoiceController {
     private var noiseFloor: Float = 0.0004
     private var segGen = 0            // 每切一段 +1，过期的预览结果丢弃
     private var previewRunning = false
-    private var pendingFinals = 0     // 已送去识别、还没粘贴的片段数
-    private var lastDraft = ""
-    // 已输出的文字，给下一段当上下文（work 队列一份，主线程一份给预览用）
-    private var context = ""
-    private var contextMain = ""
+    private var pendingSegs = 0       // 已切出、还在识别的句子
+    // 草稿（主线程）
+    private var stable = ""           // 已切出的句子的草稿
+    private var liveText = ""         // 当前这句的草稿
+    private var finalText: String?    // 整段的准确版
+    private var onFinal: (() -> Void)?
+    private var renderScheduled = false
     var isRecording: Bool { recorder.isRecording }
+    private var inline: Bool { w.live == "inline" }
 
     func micReady() -> Bool {
         switch AVCaptureDevice.authorizationStatus(for: .audio) {
@@ -392,16 +442,17 @@ final class VoiceController {
         w = settings
         downAt = Date()
         segStart = 0; scanPos = 0; speechInSeg = false; silentWindows = 0; noiseFloor = 0.0004
-        segGen += 1; lastDraft = ""; contextMain = ""
-        work.async { self.context = "" }
+        segGen += 1; pendingSegs = 0
+        stable = ""; liveText = ""; finalText = nil; onFinal = nil
+        draft.reset()
     }
 
     private func startTimers(simulated: Bool) {
-        if w.streaming && !simulated {
+        if !simulated {
             vadTimer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in self?.scan() }
         }
-        if w.preview {
-            hud.set("🎙 正在听…")
+        if w.live == "hud" { hud.set("🎙 正在听…") }
+        if w.live != "off" {
             previewTimer = Timer.scheduledTimer(withTimeInterval: w.previewInterval, repeats: true) { [weak self] _ in
                 self?.previewTick()
             }
@@ -411,6 +462,9 @@ final class VoiceController {
     /// 语音键按下：空闲则开始录音，录音中则结束
     func voiceDown(_ settings: WhisperSettings) {
         if isRecording { stop(send: true); return }
+        if finalText == nil && !draft.shown.isEmpty && onFinal == nil && pendingSegs > 0 {
+            log("上一段还在识别，稍等"); return
+        }
         guard FileManager.default.isExecutableFile(atPath: settings.cli) else {
             log("找不到 whisper-cli: \(settings.cli)（brew install whisper-cpp）"); sound("Basso"); return
         }
@@ -421,14 +475,14 @@ final class VoiceController {
         guard recorder.start(mic: settings.mic) else { sound("Basso"); return }
         resetState(settings)
         sound("Tink")
-        log("开始录音" + (w.streaming ? "（边说边出）" : ""))
+        log("开始录音（草稿: \(w.live)）")
         maxTimer = Timer.scheduledTimer(withTimeInterval: w.maxSeconds, repeats: false) { [weak self] _ in
             log("录音达到上限，自动结束"); self?.stop(send: true)
         }
         startTimers(simulated: false)
     }
 
-    /// 调试：把 16 kHz 单声道 wav 当作麦克风输入，走完整的断句、预览和识别流程
+    /// 调试：把 16 kHz 单声道 wav 当作麦克风输入，走完整流程
     func simulate(file: URL, _ settings: WhisperSettings) {
         guard let d = try? Data(contentsOf: file), d.count > 44 else { log("读不了 \(file.path)"); exit(1) }
         let pcm: [Float] = d.dropFirst(44).withUnsafeBytes { raw in
@@ -443,7 +497,7 @@ final class VoiceController {
             let end = min(pos + 1600, pcm.count)
             self.recorder.feed(Array(pcm[pos..<end]))
             pos = end
-            if self.w.streaming { self.scan() }
+            self.scan()
             if pos >= pcm.count {
                 t.invalidate()
                 self.stop(send: true) { DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { exit(0) } }
@@ -456,7 +510,7 @@ final class VoiceController {
         if isRecording && w.holdToTalk > 0 && Date().timeIntervalSince(downAt) >= w.holdToTalk { stop(send: true) }
     }
 
-    /// 简单的能量断句：说过话之后静音超过 pauseMs，就把这一段送去识别
+    /// 简单的能量断句：说过话之后静音超过 pauseMs，就把这一句的草稿定下来
     private func scan() {
         let n = recorder.count
         let pauseWindows = Int(w.pauseMs / 100)
@@ -477,89 +531,127 @@ final class VoiceController {
         }
     }
 
-    /// 定时把「当前这一句」快速识别一遍，显示在预览框里（准确版仍以停顿后的整句识别为准）
+    /// 定时把当前这一句快速识别一遍，更新草稿
     private func previewTick() {
-        // 准确版优先：有片段在等识别时不做预览；预览和准确版共用一个串行队列，不会同时抢 GPU
-        guard isRecording, speechInSeg, !previewRunning, pendingFinals == 0 else { return }
+        guard isRecording, speechInSeg, !previewRunning, pendingSegs == 0 else { return }
         let seg = recorder.slice(segStart, recorder.count)
         guard seg.count >= 8000 else { return }
         previewRunning = true
-        let gen = segGen, settings = w, ctx = contextMain
+        let gen = segGen, settings = w, ctx = stable
         work.async {
             let text = transcribeSamples(seg, settings, context: ctx)
             DispatchQueue.main.async {
                 self.previewRunning = false
                 guard gen == self.segGen, self.isRecording, text.contains(where: { $0.isLetter }) else { return }
-                self.lastDraft = text
-                self.hud.set("🎙 " + text)
-                if verbose { log("预览: \(text)") }
+                self.liveText = text
+                if verbose { log("草稿: \(text)") }
+                self.requestRender()
             }
         }
     }
 
+    /// 一句说完：识别一次，作为定稿草稿（不再反复识别），当前句草稿清空
     private func cut(at pos: Int) {
         let seg = recorder.slice(segStart, pos)
         segStart = pos
         speechInSeg = false
         silentWindows = 0
         segGen += 1
-        enqueue(seg)
+        guard w.live != "off" else { return }
+        let dur = Double(seg.count) / 16000
+        guard dur >= 0.4, rms(seg[...]) >= 0.0015 else { return }
+        pendingSegs += 1
+        let settings = w, ctx = stable
+        work.async {
+            let text = transcribeSamples(seg, settings, context: ctx)
+            DispatchQueue.main.async {
+                self.pendingSegs -= 1
+                guard self.finalText == nil else { return }
+                self.stable = joinText(self.stable, text)
+                self.liveText = ""
+                self.requestRender()
+            }
+        }
     }
 
-    /// send=false 丢弃还没送去识别的部分；then 在最后一段粘贴之后执行（比如回车）
+    /// send=false 放弃录音并删掉草稿；then 在准确版替换之后执行（比如回车）
     func stop(send: Bool, then: (() -> Void)? = nil) {
         maxTimer?.invalidate(); maxTimer = nil
         vadTimer?.invalidate(); vadTimer = nil
         previewTimer?.invalidate(); previewTimer = nil
-        if send && w.streaming { scan() }
         let all = recorder.stop()
         segGen += 1
-        guard send else { hud.hide(); sound("Funk"); log("已取消录音"); return }
+        guard send else {
+            sound("Funk"); log("已取消录音")
+            finish(with: "", then: nil)
+            return
+        }
         sound("Pop")
-        log(String(format: "录音结束，共 %.1f 秒", Double(all.count) / 16000))
-        let rest = segStart < all.count ? Array(all[segStart...]) : []
-        // 流式模式下最后一段没检测到说话就不送；非流式整段送，由能量判断
-        if speechInSeg || !w.streaming { enqueue(rest) }
-        if pendingFinals > 0 && w.preview { hud.set("⏳ " + (lastDraft.isEmpty ? "识别中…" : lastDraft)) } else { hud.hide() }
+        let dur = Double(all.count) / 16000
+        let level = rms(all[...])
+        log(String(format: "录音结束，共 %.1f 秒（RMS %.4f）", dur, level))
+        if dur < 0.4 || level < 0.0015 {
+            log("太短或太安静，忽略")
+            finish(with: stable + liveText, then: then)
+            return
+        }
+        if w.live == "hud" { hud.set("⏳ " + (stable + liveText).ifEmpty("识别中…")) }
+        let settings = w
+        let t0 = Date()
         work.async {
+            let text = transcribeSamples(all, settings, context: "")
+            let took = Date().timeIntervalSince(t0)
             DispatchQueue.main.async {
-                if !self.isRecording { self.hud.hide() }
-                if let then { DispatchQueue.main.asyncAfter(deadline: .now() + 0.3, execute: then) }
+                log(String(format: "整段识别 %.2f 秒（含排队），%d 个字", took, text.count)
+                    + (verbose || dryRun ? "：\(text)" : ""))
+                // 准确版为空（比如识别失败）就保留草稿
+                self.finish(with: text.isEmpty ? self.stable + self.liveText : text, then: then)
             }
         }
     }
 
-    private func enqueue(_ seg: [Float]) {
-        let dur = Double(seg.count) / 16000
-        let level = rms(seg[...])
-        if dur < 0.4 || level < 0.0015 {
-            if verbose { log(String(format: "跳过片段 %.1f 秒（RMS %.4f）", dur, level)) }
+    private func finish(with text: String, then: (() -> Void)?) {
+        finalText = text
+        onFinal = then
+        requestRender()
+    }
+
+    /// 把当前状态画出来；太频繁时合并
+    private func requestRender() {
+        guard !renderScheduled else { return }
+        if inline && !draft.ready {
+            renderScheduled = true
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                self.renderScheduled = false
+                self.requestRender()
+            }
             return
         }
-        pendingFinals += 1
-        let settings = w
-        work.async {
-            let t0 = Date()
-            var text = transcribeSamples(seg, settings, context: self.context)
-            let took = Date().timeIntervalSince(t0)
-            // 两段之间都是英文/数字时补一个空格
-            if let last = self.context.last, let first = text.first,
-               last.isASCII && (last.isLetter || last.isNumber), first.isASCII && (first.isLetter || first.isNumber) {
-                text = " " + text
+        if let final = finalText {
+            if inline {
+                draft.show(final)
+            } else {
+                hud.hide()
+                if !final.isEmpty && !dryRun { ClipboardKeeper.shared.paste(final) }
             }
-            self.context += text
-            DispatchQueue.main.async {
-                self.pendingFinals -= 1
-                self.contextMain += text
-                log(String(format: "片段 %.1f 秒 → 识别 %.2f 秒，%d 个字", dur, took, text.count)
-                    + (verbose || dryRun ? "：\(text)" : ""))
-                if self.isRecording && self.w.preview && !self.speechInSeg {
-                    self.lastDraft = ""
-                    self.hud.set("🎙 正在听…")
-                }
-                if text.trimmingCharacters(in: .whitespaces).isEmpty || dryRun { return }
-                self.clipboard.paste(text)
+            draft.reset()
+            finalText = nil
+            if let then = onFinal {
+                onFinal = nil
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.3, execute: then)
             }
+            return
+        }
+        guard isRecording else { return }
+        let text = joinText(stable, liveText)
+        switch w.live {
+        case "inline": draft.show(text)
+        case "hud": hud.set("🎙 " + text.ifEmpty("正在听…"))
+        default: break
         }
     }
+}
+
+extension String {
+    func ifEmpty(_ s: String) -> String { isEmpty ? s : self }
 }
