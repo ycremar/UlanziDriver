@@ -1,5 +1,5 @@
 {
-  "_说明": "按前台应用的 bundle id 选择映射；找不到就用 default。按键写法：return / escape / shift+tab / cmd+v / none；多个按键用空格分隔，如 \"cmd+a delete\"。<控件>_long = 长按动作",
+  "_说明": "按前台应用的 bundle id 选择映射；找不到就用 default。按键写法：return / escape / shift+tab / cmd+v / none；多个按键用空格分隔，如 \"cmd+a delete\"。<控件>_long = 长按动作。voice_mode: whisper = 本地识别并粘贴，keys = 语音键只发快捷键（如系统听写）",
   "default": {
     "voice": "ctrl+alt+cmd+d",
     "confirm": "return",
@@ -9,6 +9,13 @@
     "knob_left": "up"
   },
   "long_press_ms": 600,
+  "voice_mode": "whisper",
+  "whisper": {
+    "model": "~/Library/Application Support/vibekeyd/models/ggml-large-v3-turbo-q5_0.bin",
+    "language": "zh",
+    "prompt": "以下是普通话的句子，可能夹杂英文单词，例如 Claude Code、commit、pull request。请使用简体中文。",
+    "mic": "AU05"
+  },
   "apps": {
     "com.anthropic.claudefordesktop": {
       "cancel_long": "cmd+a delete"

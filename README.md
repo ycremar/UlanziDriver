@@ -5,8 +5,8 @@ Ulanzi VibeKey 是一个 AI 语音输入小键盘：1 个旋钮 + 3 个键（语
 
 - 每秒向接收器发心跳，解密按键事件（协议见 [docs/PROTOCOL.md](docs/PROTOCOL.md)）
 - 按**前台应用**把按键映射成键盘快捷键，配置文件改完立即生效
-- 语音键可以接 macOS 系统听写（接收器本身就是一个免驱 USB 麦克风）
-- 只需要『辅助功能』权限；不需要『输入监控』，也不录音
+- 语音键用**本地 whisper.cpp 模型**识别（中英混说比系统听写准），也可以改成接 macOS 系统听写
+- 需要『辅助功能』权限（发按键），本地识别还要『麦克风』权限；不需要『输入监控』，不联网
 
 > 仅在 macOS 27 / Apple Silicon（Mac mini）上测试过。
 
@@ -19,7 +19,7 @@ Ulanzi VibeKey 是一个 AI 语音输入小键盘：1 个旋钮 + 3 个键（语
 | 取消（长按 ≥0.6 秒） | 清空输入框：Claude App 里发 ⌘A ⌫，终端里发 ⌃E ⌃U |
 | 旋钮右转 / 左转 | ↓ / ↑ |
 | 旋钮按下 | Shift+Tab（Claude Code 里用来切换模式） |
-| 语音 | ⌃⌥⌘D（配合系统听写，见下文） |
+| 语音 | 开始 / 结束录音，本地识别后粘贴（`voice_mode: "keys"` 时改为发 ⌃⌥⌘D 接系统听写） |
 
 ## 安装
 
@@ -57,7 +57,32 @@ launchctl kickstart -k gui/$(id -u)/com.local.vibekeyd
 > ⚠️ **每次重新编译（重新运行 `install.sh`）后，二进制签名都会变化**，macOS 会让旧授权失效。
 > 这时要在辅助功能列表里把 vibekeyd **关掉再打开**（或者用「−」删掉后重新添加），再 kickstart 一次。
 
-### 语音键接系统听写
+### 语音键：本地识别（默认）
+
+```bash
+brew install whisper-cpp
+mkdir -p "$HOME/Library/Application Support/vibekeyd/models"
+curl -L -o "$HOME/Library/Application Support/vibekeyd/models/ggml-large-v3-turbo-q5_0.bin" \
+  https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin   # 约 550 MB
+```
+
+想要更准一点可以换完整版 `ggml-large-v3-turbo.bin`（约 1.6 GB），把配置里 `whisper.model` 改成它。
+
+第一次按语音键时系统会请求**麦克风**权限，允许后再按一次。
+
+| 操作 | 效果 |
+|---|---|
+| 按一下语音键 | 「叮」开始录音（用 AU05 接收器上的麦克风） |
+| 再按一下 | 「啵」结束，约 1 秒后文字粘贴到光标处（剪贴板原内容会恢复） |
+| 按住语音键说话，松手 | 同上（按住超过 `long_press_ms` 就算按住说话） |
+| 录音中按**确认** | 结束、粘贴，然后自动回车发送 |
+| 录音中按**取消** | 放弃这段录音 |
+
+提高准确度：把你常说的英文术语、人名、项目名写进配置的 `whisper.prompt`，模型会倾向于这样拼写。
+调试：`vibekeyd --transcribe 某个.wav` 直接识别一个文件；日志里有每次的录音时长和识别用时
+（识别出的文字只在 `-v` / `--dry-run` 时写进日志）。
+
+### 语音键接系统听写（`voice_mode: "keys"`）
 
 1. 系统设置 → 键盘 → **听写**：打开；**麦克风来源**选 `AU05`（或"自动"）。
 2. **快捷键** → **自定…** → 在实体键盘上按 **⌃⌥⌘D**（Control+Option+Command+D）。
@@ -111,6 +136,8 @@ launchctl kickstart -k gui/$(id -u)/com.local.vibekeyd
 - **长按**：给 `voice` / `confirm` / `cancel` / `knob_press` 加一个 `<控件>_long` 项（如 `cancel_long`），
   按住超过 `long_press_ms`（默认 600）就触发它。配了长按的键，短按的动作改成**松手时**发送；
   没配长按的键还是按下即发、可以按住。
+- `voice_mode`：`whisper` 本地识别；`keys` 语音键只发 `voice` 里的快捷键。
+- `whisper`：`model` 模型路径、`language`（`zh` / `en` / `auto`）、`prompt` 提示词、`mic` 麦克风名称（包含即可，找不到用系统默认）、`max_seconds` 单次最长录音（默认 120）、`cli` whisper-cli 路径（默认自动找）。
 - 查某个应用的 bundle id：`osascript -e 'id of app "应用名"'`
 - 保存后**下一次按键时**自动重新加载，不用重启。
 
@@ -136,7 +163,9 @@ launchctl bootout gui/$(id -u)/com.local.vibekeyd
 ./uninstall.sh
 ```
 
-命令行参数：`-v` 打印所有报文；`--dry-run` 只打印不发送；`--selftest` 只做 TEA 自检。
+命令行参数：`-v` 打印所有报文；`--dry-run` 只打印不发送；`--selftest` 只做 TEA 自检；`--transcribe 文件.wav` 只做一次识别。
+
+`uninstall.sh` 会把安装目录（包括 `models/` 里的模型）一起移到废纸篓。
 
 ### 升级固件
 
@@ -152,6 +181,8 @@ launchctl bootout gui/$(id -u)/com.local.vibekeyd
 | 现象 | 排查 |
 |---|---|
 | 按键完全没反应 | 看日志：是否「接收器已连接」？Ulanzi Studio 是不是又在运行（`pgrep -x UlanziDeck`）？设备是不是在待机？（按任意键唤醒） |
+| 语音键只响「咚」（错误音） | 看日志：缺 whisper-cli / 模型，或没有麦克风权限（系统设置 → 隐私与安全性 → 麦克风） |
+| 识别出来是繁体或全英文 | 调整 `whisper.prompt`，或把 `language` 固定为 `zh` |
 | 日志正常但不出字 | 辅助功能权限失效了：在设置里关掉再打开 vibekeyd，然后 kickstart |
 | 某个应用里行为不对 | 用 `--dry-run -v` 看前台 bundle id 和实际发送的键，再调整 `apps` |
 | 固件升级后失灵 | 停掉 vibekeyd，运行 `python3 tools/au05_proto.py 60` 看明文。如果解出来是乱码，说明密钥或协议变了，参考 [docs/PROTOCOL.md](docs/PROTOCOL.md) 重新分析 |

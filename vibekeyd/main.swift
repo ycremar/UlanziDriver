@@ -11,6 +11,8 @@
 //   对按键类控件可额外配置 "<控件>_long"（如 cancel_long），按住超过 long_press_ms 触发；
 //   配了 _long 的键，短按在松开时才发送。
 //
+// 语音键可选本地识别（voice.swift，"voice_mode": "whisper"），需要『麦克风』权限。
+//
 // 仅打开厂商接口（不需要『输入监控』）。发送按键需要『辅助功能』权限。
 
 import AppKit
@@ -165,6 +167,8 @@ final class Config {
     private(set) var defaults: Mapping = [:]
     private(set) var apps: [String: Mapping] = [:]
     private(set) var longPress: TimeInterval = 0.6
+    private(set) var voiceMode = "keys"
+    private(set) var whisper = WhisperSettings()
 
     init(path: URL) { self.path = path; reloadIfNeeded(force: true) }
 
@@ -193,10 +197,12 @@ final class Config {
         }
         defaults = parseMap(obj["default"])
         if let ms = obj["long_press_ms"] as? Double, ms >= 100 { longPress = ms / 1000 }
+        voiceMode = (obj["voice_mode"] as? String) ?? "keys"
+        whisper = (obj["whisper"] as? [String: Any]).map(WhisperSettings.init) ?? WhisperSettings()
         var a: [String: Mapping] = [:]
         if let appsObj = obj["apps"] as? [String: Any] { for (bid, m) in appsObj { a[bid] = parseMap(m) } }
         apps = a
-        log("配置已加载（\(apps.count) 个应用专属映射）")
+        log("配置已加载（\(apps.count) 个应用专属映射，语音模式 \(voiceMode)）")
     }
 
     func action(for key: String, bundleID: String?) -> Action? {
@@ -238,6 +244,9 @@ var heldStrokes: [Control: KeyStroke] = [:]
 /// 配了 _long 的键：按下后等待判断长短按
 struct Pending { let short: Action; let long: Action; let timer: Timer; var fired = false }
 var pending: [Control: Pending] = [:]
+let voice = VoiceController()
+/// 录音期间被「借用」的键，吞掉它们的松开事件
+var swallowUp: Set<Control> = []
 
 func handle(plain p: [UInt8]) {
     guard p.count >= 5, p[0] == 0x8B, p[1] == 0x10, let control = Control.from(code: p[2]) else {
@@ -247,6 +256,27 @@ func handle(plain p: [UInt8]) {
     let isDown = p[3] != 0
     let bundleID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
     if verbose { log("\(control.rawValue) \(isDown ? "down" : "up") @ \(bundleID ?? "?")") }
+
+    if isDown { config.reloadIfNeeded() }
+    if swallowUp.contains(control) && !isDown { swallowUp.remove(control); return }
+
+    if config.voiceMode == "whisper" {
+        let w = config.whisper
+        if control == .voice {
+            if isDown { voice.voiceDown(w) } else { voice.voiceUp(longPress: config.longPress, w) }
+            return
+        }
+        if voice.isRecording && isDown {
+            switch control {
+            case .cancel:   // 录音中按取消：放弃这段
+                voice.stop(send: false, w); swallowUp.insert(control); return
+            case .confirm:  // 录音中按确认：识别、粘贴，然后回车
+                let enter = config.action(for: "confirm", bundleID: bundleID) ?? []
+                voice.stop(send: true, w) { tap(enter) }; swallowUp.insert(control); return
+            default: break
+            }
+        }
+    }
 
     switch control {
     case .knobLeft, .knobRight:
@@ -317,6 +347,15 @@ let openResult = IOHIDManagerOpen(manager, IOOptionBits(kIOHIDOptionsTypeNone))
 if openResult != kIOReturnSuccess { log(String(format: "IOHIDManagerOpen 失败 0x%08x", openResult)) }
 
 // MARK: - Startup
+
+if let i = CommandLine.arguments.firstIndex(of: "--transcribe"), i + 1 < CommandLine.arguments.count {
+    // 调试：直接识别一个音频文件
+    let url = URL(fileURLWithPath: CommandLine.arguments[i + 1])
+    let t0 = Date()
+    let text = runWhisper(wav: url, config.whisper).map(cleanTranscript) ?? "(失败)"
+    print(String(format: "[%.2f 秒] ", Date().timeIntervalSince(t0)) + text)
+    exit(0)
+}
 
 if CommandLine.arguments.contains("--selftest") {
     let zero = teaApply([UInt8](repeating: 0, count: 8), encrypt: true)

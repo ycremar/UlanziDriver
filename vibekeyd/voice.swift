@@ -1,0 +1,277 @@
+// 本地语音识别：录音（AU05 麦克风）→ whisper.cpp → 粘贴到前台输入框。
+// 配置里 "voice_mode": "whisper" 时启用；"keys" 时语音键只发快捷键（例如接系统听写）。
+
+import AVFoundation
+import AppKit
+import CoreAudio
+import Foundation
+
+struct WhisperSettings {
+    var cli = ["/opt/homebrew/bin/whisper-cli", "/usr/local/bin/whisper-cli"]
+        .first { FileManager.default.isExecutableFile(atPath: $0) } ?? "/opt/homebrew/bin/whisper-cli"
+    var model = NSString(string: "~/Library/Application Support/vibekeyd/models/ggml-large-v3-turbo-q5_0.bin")
+        .expandingTildeInPath
+    var language = "zh"
+    var prompt = "以下是普通话的句子，可能夹杂英文单词，例如 Claude Code、commit、pull request。请使用简体中文。"
+    var mic = "AU05"
+    var maxSeconds = 120.0
+
+    init() {}
+    init(_ d: [String: Any]) {
+        if let v = d["cli"] as? String { cli = NSString(string: v).expandingTildeInPath }
+        if let v = d["model"] as? String { model = NSString(string: v).expandingTildeInPath }
+        if let v = d["language"] as? String { language = v }
+        if let v = d["prompt"] as? String { prompt = v }
+        if let v = d["mic"] as? String { mic = v }
+        if let v = d["max_seconds"] as? Double, v >= 5 { maxSeconds = v }
+    }
+}
+
+// MARK: - 麦克风
+
+func findInputDevice(named needle: String) -> AudioDeviceID? {
+    let system = AudioObjectID(kAudioObjectSystemObject)
+    var addr = AudioObjectPropertyAddress(
+        mSelector: kAudioHardwarePropertyDevices, mScope: kAudioObjectPropertyScopeGlobal,
+        mElement: kAudioObjectPropertyElementMain)
+    var size: UInt32 = 0
+    guard AudioObjectGetPropertyDataSize(system, &addr, 0, nil, &size) == noErr else { return nil }
+    var ids = [AudioDeviceID](repeating: 0, count: Int(size) / MemoryLayout<AudioDeviceID>.size)
+    guard AudioObjectGetPropertyData(system, &addr, 0, nil, &size, &ids) == noErr else { return nil }
+    for id in ids {
+        var sAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyStreams, mScope: kAudioDevicePropertyScopeInput,
+            mElement: kAudioObjectPropertyElementMain)
+        var sSize: UInt32 = 0
+        AudioObjectGetPropertyDataSize(id, &sAddr, 0, nil, &sSize)
+        if sSize == 0 { continue }
+        var nAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioObjectPropertyName, mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain)
+        var name: Unmanaged<CFString>?
+        var nSize = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        if AudioObjectGetPropertyData(id, &nAddr, 0, nil, &nSize, &name) == noErr,
+           let n = name?.takeRetainedValue() as String?, n.localizedCaseInsensitiveContains(needle) {
+            return id
+        }
+    }
+    return nil
+}
+
+final class Recorder {
+    private var engine: AVAudioEngine?
+    private var converter: AVAudioConverter?
+    private var samples: [Float] = []
+    private let lock = NSLock()
+    let target = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16000, channels: 1, interleaved: false)!
+    var isRecording: Bool { engine != nil }
+
+    func start(mic: String) -> Bool {
+        let engine = AVAudioEngine()
+        let input = engine.inputNode
+        if !mic.isEmpty {
+            if let dev = findInputDevice(named: mic), let au = input.audioUnit {
+                var d = dev
+                let st = AudioUnitSetProperty(au, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0,
+                                              &d, UInt32(MemoryLayout<AudioDeviceID>.size))
+                if st != noErr { log("切换到麦克风 \(mic) 失败（\(st)），改用系统默认输入") }
+            } else {
+                log("找不到麦克风「\(mic)」，改用系统默认输入")
+            }
+        }
+        let fmt = input.inputFormat(forBus: 0)
+        guard fmt.sampleRate > 0, fmt.channelCount > 0, let conv = AVAudioConverter(from: fmt, to: target) else {
+            log("无法打开麦克风（格式 \(fmt)）"); return false
+        }
+        conv.downmix = true
+        converter = conv
+        lock.lock(); samples.removeAll(); lock.unlock()
+        input.installTap(onBus: 0, bufferSize: 4096, format: fmt) { [weak self] buf, _ in self?.append(buf) }
+        do { try engine.start() } catch {
+            log("录音启动失败: \(error)"); input.removeTap(onBus: 0); return false
+        }
+        self.engine = engine
+        return true
+    }
+
+    private func append(_ buf: AVAudioPCMBuffer) {
+        guard let conv = converter else { return }
+        let cap = AVAudioFrameCount(Double(buf.frameLength) * target.sampleRate / buf.format.sampleRate + 64)
+        guard let out = AVAudioPCMBuffer(pcmFormat: target, frameCapacity: cap) else { return }
+        var fed = false
+        var err: NSError?
+        conv.convert(to: out, error: &err) { _, status in
+            if fed { status.pointee = .noDataNow; return nil }
+            fed = true; status.pointee = .haveData; return buf
+        }
+        guard let ch = out.floatChannelData else { return }
+        lock.lock()
+        samples.append(contentsOf: UnsafeBufferPointer(start: ch[0], count: Int(out.frameLength)))
+        lock.unlock()
+    }
+
+    func stop() -> [Float] {
+        guard let e = engine else { return [] }
+        e.inputNode.removeTap(onBus: 0)
+        e.stop()
+        engine = nil
+        lock.lock(); defer { lock.unlock() }
+        let s = samples; samples = []
+        return s
+    }
+}
+
+func wavData(_ s: [Float], rate: Int = 16000) -> Data {
+    var d = Data()
+    func u32(_ v: UInt32) { withUnsafeBytes(of: v.littleEndian) { d.append(contentsOf: $0) } }
+    func u16(_ v: UInt16) { withUnsafeBytes(of: v.littleEndian) { d.append(contentsOf: $0) } }
+    let bytes = UInt32(s.count * 2)
+    d.append(contentsOf: Array("RIFF".utf8)); u32(36 + bytes); d.append(contentsOf: Array("WAVEfmt ".utf8))
+    u32(16); u16(1); u16(1); u32(UInt32(rate)); u32(UInt32(rate * 2)); u16(2); u16(16)
+    d.append(contentsOf: Array("data".utf8)); u32(bytes)
+    for x in s { u16(UInt16(bitPattern: Int16(max(-1, min(1, x)) * 32767))) }
+    return d
+}
+
+// MARK: - 识别
+
+func runWhisper(wav: URL, _ w: WhisperSettings) -> String? {
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: w.cli)
+    var args = ["-m", w.model, "-f", wav.path, "-nt", "-np", "-l", w.language]
+    if !w.prompt.isEmpty { args += ["--prompt", w.prompt] }
+    p.arguments = args
+    let out = Pipe()
+    p.standardOutput = out
+    p.standardError = FileHandle.nullDevice
+    do { try p.run() } catch { log("无法运行 whisper-cli（\(w.cli)）: \(error)"); return nil }
+    let data = out.fileHandleForReading.readDataToEndOfFile()
+    p.waitUntilExit()
+    guard p.terminationStatus == 0 else { log("whisper-cli 出错，退出码 \(p.terminationStatus)"); return nil }
+    return String(data: data, encoding: .utf8)
+}
+
+func isCJK(_ c: Character) -> Bool {
+    c.unicodeScalars.contains { (0x4E00...0x9FFF).contains($0.value) || (0x3400...0x4DBF).contains($0.value) }
+}
+
+/// 静音时 whisper 常见的「幻觉」句子
+let hallucinations = ["字幕由", "字幕提供", "请不吝点赞", "订阅", "Amara.org", "明镜与点点", "[BLANK_AUDIO]", "(音乐)", "(笑)"]
+
+func cleanTranscript(_ raw: String) -> String {
+    let lines = raw.split(whereSeparator: \.isNewline)
+        .map { $0.trimmingCharacters(in: .whitespaces) }
+        .filter { l in !l.isEmpty && !hallucinations.contains { l.contains($0) } }
+    let text = lines.joined(separator: " ")
+    // 紧挨中文的半角标点换成全角
+    let map: [Character: Character] = [",": "，", "?": "？", "!": "！", ":": "：", ";": "；", ".": "。"]
+    let chars = Array(text)
+    var out = ""
+    for (i, c) in chars.enumerated() {
+        if let full = map[c] {
+            let prev = i > 0 ? chars[i - 1] : " "
+            let next = i + 1 < chars.count ? chars[i + 1] : " "
+            let nextIsDigit = next.isNumber && next.isASCII
+            if (isCJK(prev) || isCJK(next)) && !nextIsDigit { out.append(full); continue }
+        }
+        out.append(c)
+    }
+    return out.trimmingCharacters(in: .whitespacesAndNewlines)
+}
+
+// MARK: - 粘贴
+
+func pasteText(_ text: String) {
+    let pb = NSPasteboard.general
+    let saved: [NSPasteboardItem] = (pb.pasteboardItems ?? []).map { item in
+        let copy = NSPasteboardItem()
+        for t in item.types { if let d = item.data(forType: t) { copy.setData(d, forType: t) } }
+        return copy
+    }
+    pb.clearContents()
+    pb.setString(text, forType: .string)
+    // 让剪贴板管理器忽略这条临时内容
+    pb.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.TransientType"))
+    tap([KeyStroke(keyCode: 9, flags: .maskCommand)])  // ⌘V
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
+        pb.clearContents()
+        if !saved.isEmpty { pb.writeObjects(saved) }
+    }
+}
+
+// MARK: - 控制
+
+func sound(_ name: String) { NSSound(named: NSSound.Name(name))?.play() }
+
+final class VoiceController {
+    let recorder = Recorder()
+    private(set) var busy = false
+    private var downAt = Date()
+    private var maxTimer: Timer?
+    var isRecording: Bool { recorder.isRecording }
+
+    func micReady() -> Bool {
+        switch AVCaptureDevice.authorizationStatus(for: .audio) {
+        case .authorized: return true
+        case .notDetermined:
+            log("请求麦克风权限……（允许后再按一次语音键）")
+            AVCaptureDevice.requestAccess(for: .audio) { ok in log("麦克风权限: \(ok ? "已允许" : "被拒绝")") }
+            return false
+        default:
+            log("没有麦克风权限：系统设置 → 隐私与安全性 → 麦克风 → 打开 vibekeyd")
+            return false
+        }
+    }
+
+    /// 语音键按下：空闲则开始录音，录音中则结束并识别
+    func voiceDown(_ w: WhisperSettings) {
+        if isRecording { stop(send: true, w); return }
+        if busy { log("上一段还在识别，稍等"); return }
+        guard FileManager.default.isExecutableFile(atPath: w.cli) else {
+            log("找不到 whisper-cli: \(w.cli)（brew install whisper-cpp）"); sound("Basso"); return
+        }
+        guard FileManager.default.fileExists(atPath: w.model) else { log("找不到模型: \(w.model)"); sound("Basso"); return }
+        guard micReady() else { sound("Basso"); return }
+        guard recorder.start(mic: w.mic) else { sound("Basso"); return }
+        downAt = Date()
+        sound("Tink")
+        log("开始录音")
+        maxTimer = Timer.scheduledTimer(withTimeInterval: w.maxSeconds, repeats: false) { [weak self] _ in
+            log("录音达到上限，自动结束"); self?.stop(send: true, w)
+        }
+    }
+
+    /// 语音键松开：按住超过 longPress 视为「按住说话」，松手即结束
+    func voiceUp(longPress: TimeInterval, _ w: WhisperSettings) {
+        if isRecording && Date().timeIntervalSince(downAt) >= longPress { stop(send: true, w) }
+    }
+
+    /// send=false 丢弃录音；then 在粘贴之后执行（比如回车）
+    func stop(send: Bool, _ w: WhisperSettings, then: (() -> Void)? = nil) {
+        maxTimer?.invalidate(); maxTimer = nil
+        let s = recorder.stop()
+        guard send else { sound("Funk"); log("已取消录音"); return }
+        sound("Pop")
+        let dur = Double(s.count) / 16000
+        let rms = s.isEmpty ? 0 : sqrt(s.reduce(0) { $0 + $1 * $1 } / Float(s.count))
+        log(String(format: "录音 %.1f 秒（RMS %.4f）", dur, rms))
+        if dur < 0.4 || rms < 0.0015 { log("太短或太安静，忽略"); return }
+        busy = true
+        DispatchQueue.global(qos: .userInitiated).async {
+            let url = FileManager.default.temporaryDirectory.appendingPathComponent("vibekeyd-\(getpid()).wav")
+            try? wavData(s).write(to: url)
+            let t0 = Date()
+            let text = runWhisper(wav: url, w).map(cleanTranscript) ?? ""
+            try? FileManager.default.removeItem(at: url)
+            let took = Date().timeIntervalSince(t0)
+            DispatchQueue.main.async {
+                self.busy = false
+                log(String(format: "识别用时 %.2f 秒，%d 个字", took, text.count) + (verbose || dryRun ? "：\(text)" : ""))
+                if text.isEmpty { sound("Basso"); return }
+                if dryRun { return }
+                pasteText(text)
+                if let then { DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: then) }
+            }
+        }
+    }
+}

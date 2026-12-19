@@ -20,14 +20,15 @@ command -v swiftc >/dev/null || { echo "需要 Swift 编译器：xcode-select --
 
 echo "==> 编译"
 mkdir -p "$INSTALL_DIR"
-swiftc -O -o "$INSTALL_DIR/vibekeyd.new" "$REPO/vibekeyd/main.swift"
+swiftc -O -o "$INSTALL_DIR/vibekeyd.new" "$REPO/vibekeyd/main.swift" "$REPO/vibekeyd/voice.swift" \
+  -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker "$REPO/vibekeyd/Info.plist"
 codesign -s - -f --identifier "$LABEL" "$INSTALL_DIR/vibekeyd.new" 2>/dev/null
 "$INSTALL_DIR/vibekeyd.new" --selftest
 
 echo "==> 安装到 $INSTALL_DIR"
 launchctl bootout "$DOMAIN/$LABEL" 2>/dev/null || true
 mv -f "$INSTALL_DIR/vibekeyd.new" "$INSTALL_DIR/vibekeyd"
-cp -f "$REPO/vibekeyd/main.swift" "$INSTALL_DIR/main.swift"
+cp -f "$REPO"/vibekeyd/*.swift "$INSTALL_DIR/"
 
 if [ ! -f "$CONFIG" ]; then
   mkdir -p "$(dirname "$CONFIG")"
