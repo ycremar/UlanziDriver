@@ -263,7 +263,7 @@ func handle(plain p: [UInt8]) {
     if config.voiceMode == "whisper" {
         let w = config.whisper
         if control == .voice {
-            if isDown { voice.voiceDown(w) } else { voice.voiceUp(longPress: config.longPress, w) }
+            if isDown { voice.voiceDown(w) } else { voice.voiceUp(w) }
             return
         }
         if voice.isRecording && isDown {

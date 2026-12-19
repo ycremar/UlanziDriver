@@ -15,6 +15,8 @@ struct WhisperSettings {
     var prompt = "以下是普通话的句子，常夹杂英文术语，例如 Claude、Claude Code、Anthropic、ChatGPT、OpenAI、Gemini、GitHub、benchmark、model、latency、token、prompt、agent、API、LLM、fine-tune、embedding、commit、pull request。请使用简体中文。"
     var mic = "AU05"
     var maxSeconds = 120.0
+    /// 按住语音键超过这么久再松手，视为「按住说话」（松手结束）；更短的按键都算「点按切换」
+    var holdToTalk = 1.5
     /// 识别后的文字替换（不区分大小写、整词匹配，长的先换），用来纠正模型常拼错的词
     var replace: [(String, String)] = [("Cloud Code", "Claude Code"), ("Claud", "Claude")]
 
@@ -26,6 +28,7 @@ struct WhisperSettings {
         if let v = d["prompt"] as? String { prompt = v }
         if let v = d["mic"] as? String { mic = v }
         if let v = d["max_seconds"] as? Double, v >= 5 { maxSeconds = v }
+        if let v = d["hold_to_talk_seconds"] as? Double { holdToTalk = v }
         if let v = d["replace"] as? [String: String] {
             replace = v.filter { !$0.key.isEmpty }.sorted { $0.key.count > $1.key.count }.map { ($0.key, $0.value) }
         }
@@ -267,9 +270,9 @@ final class VoiceController {
         }
     }
 
-    /// 语音键松开：按住超过 longPress 视为「按住说话」，松手即结束
-    func voiceUp(longPress: TimeInterval, _ w: WhisperSettings) {
-        if isRecording && Date().timeIntervalSince(downAt) >= longPress { stop(send: true, w) }
+    /// 语音键松开：按住超过 holdToTalk 视为「按住说话」，松手即结束（0 = 关闭）
+    func voiceUp(_ w: WhisperSettings) {
+        if isRecording && w.holdToTalk > 0 && Date().timeIntervalSince(downAt) >= w.holdToTalk { stop(send: true, w) }
     }
 
     /// send=false 丢弃录音；then 在粘贴之后执行（比如回车）
@@ -283,9 +286,14 @@ final class VoiceController {
         log(String(format: "录音 %.1f 秒（RMS %.4f）", dur, rms))
         if dur < 0.4 || rms < 0.0015 { log("太短或太安静，忽略"); return }
         busy = true
+        // 音量偏小时放大（峰值拉到 0.9，最多 20 倍）
+        let peak = s.reduce(Float(0)) { max($0, abs($1)) }
+        let gain = peak > 0 ? min(0.9 / peak, 20) : 1
+        let audio = gain > 1.05 ? s.map { $0 * gain } : s
+        if verbose { log(String(format: "增益 ×%.1f", gain)) }
         DispatchQueue.global(qos: .userInitiated).async {
             let url = FileManager.default.temporaryDirectory.appendingPathComponent("vibekeyd-\(getpid()).wav")
-            try? wavData(s).write(to: url)
+            try? wavData(audio).write(to: url)
             let t0 = Date()
             let text = runWhisper(wav: url, w).map { applyReplacements(cleanTranscript($0), w) } ?? ""
             try? FileManager.default.removeItem(at: url)
