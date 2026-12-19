@@ -164,7 +164,18 @@ func isCJK(_ c: Character) -> Bool {
 let hallucinations = ["字幕由", "字幕提供", "请不吝点赞", "订阅", "Amara.org", "明镜与点点", "[BLANK_AUDIO]", "(音乐)", "(笑)"]
 
 /// 不区分大小写、按整词替换（前后不能紧挨英文字母，紧挨中文没关系）
+/// 重复替换直到不再变化（最多 3 轮），这样一条替换的结果还能被另一条修正
 func applyReplacements(_ s: String, _ w: WhisperSettings) -> String {
+    var cur = s
+    for _ in 0..<3 {
+        let next = replaceOnce(cur, w)
+        if next == cur { break }
+        cur = next
+    }
+    return cur
+}
+
+func replaceOnce(_ s: String, _ w: WhisperSettings) -> String {
     w.replace.reduce(s) { text, r in
         let pattern = "(?<![A-Za-z])" + NSRegularExpression.escapedPattern(for: r.0) + "(?![A-Za-z])"
         guard let re = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { return text }
