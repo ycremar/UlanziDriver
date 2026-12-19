@@ -269,10 +269,10 @@ func handle(plain p: [UInt8]) {
         if voice.isRecording && isDown {
             switch control {
             case .cancel:   // 录音中按取消：放弃这段
-                voice.stop(send: false, w); swallowUp.insert(control); return
+                voice.stop(send: false); swallowUp.insert(control); return
             case .confirm:  // 录音中按确认：识别、粘贴，然后回车
                 let enter = config.action(for: "confirm", bundleID: bundleID) ?? []
-                voice.stop(send: true, w) { tap(enter) }; swallowUp.insert(control); return
+                voice.stop(send: true) { tap(enter) }; swallowUp.insert(control); return
             default: break
             }
         }
@@ -355,6 +355,12 @@ if let i = CommandLine.arguments.firstIndex(of: "--transcribe"), i + 1 < Command
     let text = runWhisper(wav: url, config.whisper).map { applyReplacements(cleanTranscript($0), config.whisper) } ?? "(失败)"
     print(String(format: "[%.2f 秒] ", Date().timeIntervalSince(t0)) + text)
     exit(0)
+}
+
+if let i = CommandLine.arguments.firstIndex(of: "--simulate"), i + 1 < CommandLine.arguments.count {
+    // 调试：把音频文件当麦克风输入，测试边说边出（配合 --dry-run 只打印）
+    voice.simulate(file: URL(fileURLWithPath: CommandLine.arguments[i + 1]), config.whisper)
+    RunLoop.main.run()
 }
 
 if CommandLine.arguments.contains("--selftest") {
