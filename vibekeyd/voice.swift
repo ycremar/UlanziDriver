@@ -21,6 +21,9 @@ struct WhisperSettings {
     var streaming = true
     var pauseMs = 600.0
     var maxSegmentSeconds = 15.0
+    /// 屏幕上方的实时预览框：说话时滚动显示草稿，停顿后准确版粘贴进输入框
+    var preview = true
+    var previewInterval = 1.0
     /// 识别后的文字替换（不区分大小写、整词匹配，长的先换），用来纠正模型常拼错的词
     var replace: [(String, String)] = [("Cloud Code", "Claude Code"), ("Claud", "Claude")]
 
@@ -36,6 +39,8 @@ struct WhisperSettings {
         if let v = d["streaming"] as? Bool { streaming = v }
         if let v = d["pause_ms"] as? Double, v >= 200 { pauseMs = v }
         if let v = d["max_segment_seconds"] as? Double, v >= 3 { maxSegmentSeconds = v }
+        if let v = d["preview"] as? Bool { preview = v }
+        if let v = d["preview_interval"] as? Double, v >= 0.3 { previewInterval = v }
         if let v = d["replace"] as? [String: String] {
             replace = v.filter { !$0.key.isEmpty }.sorted { $0.key.count > $1.key.count }.map { ($0.key, $0.value) }
         }
@@ -275,15 +280,85 @@ func rms(_ s: ArraySlice<Float>) -> Float {
     s.isEmpty ? 0 : sqrt(s.reduce(0) { $0 + $1 * $1 } / Float(s.count))
 }
 
+/// 一段 16 kHz 音频 → 文字（放大音量、写临时 wav、跑 whisper、清理、替换）
+func transcribeSamples(_ seg: [Float], _ settings: WhisperSettings, context: String) -> String {
+    let peak = seg.reduce(Float(0)) { max($0, abs($1)) }
+    let gain = peak > 0 ? min(0.9 / peak, 20) : 1  // 音量偏小时放大，最多 20 倍
+    let audio = gain > 1.05 ? seg.map { $0 * gain } : seg
+    var ws = settings
+    if !context.isEmpty { ws.prompt += " " + String(context.suffix(80)) }
+    let url = FileManager.default.temporaryDirectory.appendingPathComponent("vibekeyd-\(UUID().uuidString).wav")
+    try? wavData(audio).write(to: url)
+    defer { try? FileManager.default.removeItem(at: url) }
+    return runWhisper(wav: url, ws).map { applyReplacements(cleanTranscript($0), settings) } ?? ""
+}
+
+// MARK: - 预览框
+
+final class PreviewHUD {
+    private var panel: NSPanel?
+    private let label = NSTextField(wrappingLabelWithString: "")
+    private let maxWidth: CGFloat = 640
+
+    private func ensure() -> NSPanel {
+        if let p = panel { return p }
+        let p = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 300, height: 44),
+                        styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        p.level = .statusBar
+        p.isOpaque = false
+        p.backgroundColor = .clear
+        p.hasShadow = true
+        p.ignoresMouseEvents = true
+        p.hidesOnDeactivate = false
+        p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+        let bg = NSVisualEffectView()
+        bg.material = .hudWindow
+        bg.blendingMode = .behindWindow
+        bg.state = .active
+        bg.wantsLayer = true
+        bg.layer?.cornerRadius = 12
+        bg.layer?.masksToBounds = true
+        label.font = .systemFont(ofSize: 16)
+        label.textColor = .labelColor
+        label.maximumNumberOfLines = 3
+        label.translatesAutoresizingMaskIntoConstraints = true
+        bg.addSubview(label)
+        p.contentView = bg
+        panel = p
+        return p
+    }
+
+    func set(_ text: String) {
+        let p = ensure()
+        // 太长时只显示末尾
+        label.stringValue = text.count > 120 ? "…" + String(text.suffix(120)) : text
+        let fit = label.sizeThatFits(NSSize(width: maxWidth - 32, height: .greatestFiniteMagnitude))
+        let w = min(maxWidth, max(220, ceil(fit.width) + 32)), h = ceil(fit.height) + 22
+        label.frame = NSRect(x: 16, y: 11, width: w - 32, height: ceil(fit.height))
+        let mouse = NSEvent.mouseLocation
+        let screen = NSScreen.screens.first { $0.frame.contains(mouse) } ?? NSScreen.main
+        if let vf = screen?.visibleFrame {
+            p.setFrame(NSRect(x: vf.midX - w / 2, y: vf.maxY - h - 14, width: w, height: h), display: true)
+        }
+        p.orderFrontRegardless()
+    }
+
+    func hide() { panel?.orderOut(nil) }
+}
+
+// MARK: - 控制
+
 final class VoiceController {
     let recorder = Recorder()
     private let clipboard = ClipboardKeeper()
+    private let hud = PreviewHUD()
     /// 串行队列：片段按顺序识别，结果按顺序粘贴
     private let work = DispatchQueue(label: "vibekeyd.whisper")
     private var w = WhisperSettings()
     private var downAt = Date()
     private var maxTimer: Timer?
     private var vadTimer: Timer?
+    private var previewTimer: Timer?
     // 断句状态（主线程）
     private let window = 1600  // 100 ms
     private var segStart = 0
@@ -291,8 +366,13 @@ final class VoiceController {
     private var speechInSeg = false
     private var silentWindows = 0
     private var noiseFloor: Float = 0.0004
-    // 已输出的文字（只在 work 队列里读写），给下一段当上下文
+    private var segGen = 0            // 每切一段 +1，过期的预览结果丢弃
+    private var previewRunning = false
+    private var pendingFinals = 0     // 已送去识别、还没粘贴的片段数
+    private var lastDraft = ""
+    // 已输出的文字，给下一段当上下文（work 队列一份，主线程一份给预览用）
     private var context = ""
+    private var contextMain = ""
     var isRecording: Bool { recorder.isRecording }
 
     func micReady() -> Bool {
@@ -308,6 +388,26 @@ final class VoiceController {
         }
     }
 
+    private func resetState(_ settings: WhisperSettings) {
+        w = settings
+        downAt = Date()
+        segStart = 0; scanPos = 0; speechInSeg = false; silentWindows = 0; noiseFloor = 0.0004
+        segGen += 1; lastDraft = ""; contextMain = ""
+        work.async { self.context = "" }
+    }
+
+    private func startTimers(simulated: Bool) {
+        if w.streaming && !simulated {
+            vadTimer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in self?.scan() }
+        }
+        if w.preview {
+            hud.set("🎙 正在听…")
+            previewTimer = Timer.scheduledTimer(withTimeInterval: w.previewInterval, repeats: true) { [weak self] _ in
+                self?.previewTick()
+            }
+        }
+    }
+
     /// 语音键按下：空闲则开始录音，录音中则结束
     func voiceDown(_ settings: WhisperSettings) {
         if isRecording { stop(send: true); return }
@@ -319,39 +419,34 @@ final class VoiceController {
         }
         guard micReady() else { sound("Basso"); return }
         guard recorder.start(mic: settings.mic) else { sound("Basso"); return }
-        w = settings
-        downAt = Date()
-        segStart = 0; scanPos = 0; speechInSeg = false; silentWindows = 0; noiseFloor = 0.0004
-        work.async { self.context = "" }
+        resetState(settings)
         sound("Tink")
         log("开始录音" + (w.streaming ? "（边说边出）" : ""))
         maxTimer = Timer.scheduledTimer(withTimeInterval: w.maxSeconds, repeats: false) { [weak self] _ in
             log("录音达到上限，自动结束"); self?.stop(send: true)
         }
-        if w.streaming {
-            vadTimer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in self?.scan() }
-        }
+        startTimers(simulated: false)
     }
 
-    /// 调试：把 16 kHz 单声道 wav 当作麦克风输入，走完整的断句和识别流程
+    /// 调试：把 16 kHz 单声道 wav 当作麦克风输入，走完整的断句、预览和识别流程
     func simulate(file: URL, _ settings: WhisperSettings) {
         guard let d = try? Data(contentsOf: file), d.count > 44 else { log("读不了 \(file.path)"); exit(1) }
         let pcm: [Float] = d.dropFirst(44).withUnsafeBytes { raw in
             raw.bindMemory(to: Int16.self).map { Float(Int16(littleEndian: $0)) / 32768 }
         }
-        w = settings
-        segStart = 0; scanPos = 0; speechInSeg = false; silentWindows = 0; noiseFloor = 0.0004
         recorder.beginSimulated()
+        resetState(settings)
+        startTimers(simulated: true)
         log(String(format: "模拟输入 %.1f 秒", Double(pcm.count) / 16000))
         var pos = 0
         Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { t in
             let end = min(pos + 1600, pcm.count)
             self.recorder.feed(Array(pcm[pos..<end]))
             pos = end
-            self.scan()
+            if self.w.streaming { self.scan() }
             if pos >= pcm.count {
                 t.invalidate()
-                self.stop(send: true) { exit(0) }
+                self.stop(send: true) { DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { exit(0) } }
             }
         }
     }
@@ -382,11 +477,32 @@ final class VoiceController {
         }
     }
 
+    /// 定时把「当前这一句」快速识别一遍，显示在预览框里（准确版仍以停顿后的整句识别为准）
+    private func previewTick() {
+        // 准确版优先：有片段在等识别时不做预览；预览和准确版共用一个串行队列，不会同时抢 GPU
+        guard isRecording, speechInSeg, !previewRunning, pendingFinals == 0 else { return }
+        let seg = recorder.slice(segStart, recorder.count)
+        guard seg.count >= 8000 else { return }
+        previewRunning = true
+        let gen = segGen, settings = w, ctx = contextMain
+        work.async {
+            let text = transcribeSamples(seg, settings, context: ctx)
+            DispatchQueue.main.async {
+                self.previewRunning = false
+                guard gen == self.segGen, self.isRecording, text.contains(where: { $0.isLetter }) else { return }
+                self.lastDraft = text
+                self.hud.set("🎙 " + text)
+                if verbose { log("预览: \(text)") }
+            }
+        }
+    }
+
     private func cut(at pos: Int) {
         let seg = recorder.slice(segStart, pos)
         segStart = pos
         speechInSeg = false
         silentWindows = 0
+        segGen += 1
         enqueue(seg)
     }
 
@@ -394,16 +510,22 @@ final class VoiceController {
     func stop(send: Bool, then: (() -> Void)? = nil) {
         maxTimer?.invalidate(); maxTimer = nil
         vadTimer?.invalidate(); vadTimer = nil
-        if send { scan() }
+        previewTimer?.invalidate(); previewTimer = nil
+        if send && w.streaming { scan() }
         let all = recorder.stop()
-        guard send else { sound("Funk"); log("已取消录音"); return }
+        segGen += 1
+        guard send else { hud.hide(); sound("Funk"); log("已取消录音"); return }
         sound("Pop")
         log(String(format: "录音结束，共 %.1f 秒", Double(all.count) / 16000))
         let rest = segStart < all.count ? Array(all[segStart...]) : []
         // 流式模式下最后一段没检测到说话就不送；非流式整段送，由能量判断
         if speechInSeg || !w.streaming { enqueue(rest) }
-        if let then {
-            work.async { DispatchQueue.main.asyncAfter(deadline: .now() + 0.3, execute: then) }
+        if pendingFinals > 0 && w.preview { hud.set("⏳ " + (lastDraft.isEmpty ? "识别中…" : lastDraft)) } else { hud.hide() }
+        work.async {
+            DispatchQueue.main.async {
+                if !self.isRecording { self.hud.hide() }
+                if let then { DispatchQueue.main.asyncAfter(deadline: .now() + 0.3, execute: then) }
+            }
         }
     }
 
@@ -414,19 +536,11 @@ final class VoiceController {
             if verbose { log(String(format: "跳过片段 %.1f 秒（RMS %.4f）", dur, level)) }
             return
         }
-        // 音量偏小时放大（峰值拉到 0.9，最多 20 倍）
-        let peak = seg.reduce(Float(0)) { max($0, abs($1)) }
-        let gain = peak > 0 ? min(0.9 / peak, 20) : 1
-        let audio = gain > 1.05 ? seg.map { $0 * gain } : seg
+        pendingFinals += 1
         let settings = w
         work.async {
-            var ws = settings
-            if !self.context.isEmpty { ws.prompt += " " + String(self.context.suffix(80)) }
-            let url = FileManager.default.temporaryDirectory.appendingPathComponent("vibekeyd-\(getpid()).wav")
-            try? wavData(audio).write(to: url)
             let t0 = Date()
-            var text = runWhisper(wav: url, ws).map { applyReplacements(cleanTranscript($0), settings) } ?? ""
-            try? FileManager.default.removeItem(at: url)
+            var text = transcribeSamples(seg, settings, context: self.context)
             let took = Date().timeIntervalSince(t0)
             // 两段之间都是英文/数字时补一个空格
             if let last = self.context.last, let first = text.first,
@@ -435,8 +549,14 @@ final class VoiceController {
             }
             self.context += text
             DispatchQueue.main.async {
+                self.pendingFinals -= 1
+                self.contextMain += text
                 log(String(format: "片段 %.1f 秒 → 识别 %.2f 秒，%d 个字", dur, took, text.count)
                     + (verbose || dryRun ? "：\(text)" : ""))
+                if self.isRecording && self.w.preview && !self.speechInSeg {
+                    self.lastDraft = ""
+                    self.hud.set("🎙 正在听…")
+                }
                 if text.trimmingCharacters(in: .whitespaces).isEmpty || dryRun { return }
                 self.clipboard.paste(text)
             }

@@ -20,6 +20,10 @@ import ApplicationServices
 import Foundation
 import IOKit.hid
 
+// 需要 NSApplication 才能显示预览框；accessory = 不出现在 Dock
+let app = NSApplication.shared
+app.setActivationPolicy(.accessory)
+
 // MARK: - TEA
 
 let teaKey: [UInt32] = [0xCAA5_BACA, 0xBC2A_8A6D, 0xCA5A_9EBA, 0x9BB8_8BCA]
@@ -360,7 +364,7 @@ if let i = CommandLine.arguments.firstIndex(of: "--transcribe"), i + 1 < Command
 if let i = CommandLine.arguments.firstIndex(of: "--simulate"), i + 1 < CommandLine.arguments.count {
     // 调试：把音频文件当麦克风输入，测试边说边出（配合 --dry-run 只打印）
     voice.simulate(file: URL(fileURLWithPath: CommandLine.arguments[i + 1]), config.whisper)
-    RunLoop.main.run()
+    app.run()
 }
 
 if CommandLine.arguments.contains("--selftest") {
@@ -380,4 +384,4 @@ log("配置文件: \(configURL.path)")
 
 Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { _ in devices.forEach(sendHeartbeat) }
 signal(SIGTERM) { _ in exit(0) }
-RunLoop.main.run()
+app.run()
