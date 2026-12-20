@@ -22,8 +22,20 @@ echo "==> 编译"
 mkdir -p "$INSTALL_DIR"
 swiftc -O -o "$INSTALL_DIR/vibekeyd.new" "$REPO/vibekeyd/main.swift" "$REPO/vibekeyd/voice.swift" \
   -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker "$REPO/vibekeyd/Info.plist"
-codesign -s - -f --identifier "$LABEL" "$INSTALL_DIR/vibekeyd.new" 2>/dev/null
-"$INSTALL_DIR/vibekeyd.new" --selftest
+# 签名：有固定的签名证书就用它（重新编译后辅助功能/麦克风权限不会失效），否则临时签名
+# 可用 VIBEKEYD_SIGN_ID 指定证书（SHA-1，用 security find-identity -v -p codesigning 查）；默认用第一张有效的 Apple Development 证书
+SIGN_ID="${VIBEKEYD_SIGN_ID:-$(security find-identity -v -p codesigning 2>/dev/null | awk '/Apple Development/ && !/CSSMERR/ {print $2; exit}')}"
+if [ -n "$SIGN_ID" ] && codesign -s "$SIGN_ID" -f --identifier "$LABEL" "$INSTALL_DIR/vibekeyd.new" 2>/dev/null; then
+  echo "==> 已用证书签名：$(codesign -dvv "$INSTALL_DIR/vibekeyd.new" 2>&1 | sed -n "s/^Authority=//p" | head -1)"
+else
+  codesign -s - -f --identifier "$LABEL" "$INSTALL_DIR/vibekeyd.new" 2>/dev/null
+  echo "==> 没有可用的签名证书，用临时签名（每次重新编译后要重新授权）"
+fi
+if ! "$INSTALL_DIR/vibekeyd.new" --selftest; then
+  echo "==> 用证书签名后无法运行，改用临时签名" >&2
+  codesign -s - -f --identifier "$LABEL" "$INSTALL_DIR/vibekeyd.new" 2>/dev/null
+  "$INSTALL_DIR/vibekeyd.new" --selftest
+fi
 
 echo "==> 安装到 $INSTALL_DIR"
 launchctl bootout "$DOMAIN/$LABEL" 2>/dev/null || true
@@ -52,6 +64,6 @@ cat <<EOF
 ✅ 安装完成。
 如果日志显示「辅助功能权限: 未授予」：
   系统设置 → 隐私与安全性 → 辅助功能 → 打开 vibekeyd
-  （每次重新编译后都要先关掉再打开一次，因为签名变了）
+  （用证书签名时只需授权一次；临时签名时每次重新编译都要删掉再重新添加）
 然后运行：launchctl kickstart -k $DOMAIN/$LABEL
 EOF

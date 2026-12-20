@@ -54,8 +54,10 @@ launchctl kickstart -k gui/$(id -u)/com.local.vibekeyd
 
 日志里出现「辅助功能权限: 已授予」就表示可以用了。
 
-> ⚠️ **每次重新编译（重新运行 `install.sh`）后，二进制签名都会变化**，macOS 会让旧授权失效。
-> 这时要在辅助功能列表里把 vibekeyd **关掉再打开**（或者用「−」删掉后重新添加），再 kickstart 一次。
+> **签名与授权**：`install.sh` 会自动用钥匙串里有效的 Apple Development 证书签名（跳过已吊销的；也可用 `VIBEKEYD_SIGN_ID=<SHA-1>` 指定），
+> 这样重新编译后授权仍然有效，只需授权一次。查看证书：`security find-identity -v -p codesigning`。
+> 没有证书时会退回临时签名，那样**每次重新编译后授权都会失效**，要在辅助功能列表里用「−」删掉 vibekeyd 再「+」重新添加，然后 kickstart。
+> ⚠️ 不要用已吊销的证书签名：macOS 会把程序当成恶意软件直接杀掉并移进废纸篓。
 
 ### 语音键：本地识别（默认）
 
@@ -193,7 +195,7 @@ launchctl bootout gui/$(id -u)/com.local.vibekeyd
 | 按键完全没反应 | 看日志：是否「接收器已连接」？Ulanzi Studio 是不是又在运行（`pgrep -x UlanziDeck`）？设备是不是在待机？（按任意键唤醒） |
 | 语音键只响「咚」（错误音） | 看日志：缺 whisper-cli / 模型，或没有麦克风权限（系统设置 → 隐私与安全性 → 麦克风） |
 | 识别出来是繁体或全英文 | 调整 `whisper.prompt`，或把 `language` 固定为 `zh` |
-| 日志正常但不出字 | 辅助功能权限失效了：在设置里关掉再打开 vibekeyd，然后 kickstart |
+| 日志正常但不出字 | 辅助功能权限失效了：在设置里用「−」删掉 vibekeyd 再「+」重新添加，然后 kickstart |
 | 某个应用里行为不对 | 用 `--dry-run -v` 看前台 bundle id 和实际发送的键，再调整 `apps` |
 | 固件升级后失灵 | 停掉 vibekeyd，运行 `python3 tools/au05_proto.py 60` 看明文。如果解出来是乱码，说明密钥或协议变了，参考 [docs/PROTOCOL.md](docs/PROTOCOL.md) 重新分析 |
 
