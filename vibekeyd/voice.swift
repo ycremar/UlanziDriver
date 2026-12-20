@@ -5,6 +5,7 @@ import AVFoundation
 import AppKit
 import CoreAudio
 import Foundation
+import Speech
 
 struct WhisperSettings {
     var cli = ["/opt/homebrew/bin/whisper-cli", "/usr/local/bin/whisper-cli"]
@@ -20,6 +21,9 @@ struct WhisperSettings {
     /// 说话时的实时草稿显示在哪：inline = 直接打在输入框里，hud = 屏幕上方的预览框，off = 不显示
     /// 不管哪种，说完后都会对整段录音重新识别一遍，用准确版替换草稿
     var live = "inline"
+    /// 草稿用什么识别：apple = 系统语音识别（和系统听写同一个引擎，一个字一个字地出）；whisper = 每秒跑一遍 whisper
+    var draftEngine = "apple"
+    var appleLocale = "zh-CN"
     var previewInterval = 1.0
     /// 草稿按停顿分句（停顿超过 pauseMs 的句子定稿为草稿，不再反复识别）
     var pauseMs = 600.0
@@ -37,6 +41,8 @@ struct WhisperSettings {
         if let v = d["max_seconds"] as? Double, v >= 5 { maxSeconds = v }
         if let v = d["hold_to_talk_seconds"] as? Double { holdToTalk = v }
         if let v = d["live"] as? String { live = v }
+        if let v = d["draft_engine"] as? String { draftEngine = v }
+        if let v = d["apple_locale"] as? String { appleLocale = v }
         if let v = d["pause_ms"] as? Double, v >= 200 { pauseMs = v }
         if let v = d["max_segment_seconds"] as? Double, v >= 3 { maxSegmentSeconds = v }
         if let v = d["preview_interval"] as? Double, v >= 0.3 { previewInterval = v }
@@ -84,11 +90,20 @@ final class Recorder {
     private let lock = NSLock()
     let target = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16000, channels: 1, interleaved: false)!
     private var simulated = false
+    /// 每块 16 kHz 音频也交给它一份（系统语音识别用）；在音频线程调用
+    var onBuffer: ((AVAudioPCMBuffer) -> Void)?
     var isRecording: Bool { engine != nil || simulated }
 
     /// 调试：不用麦克风，把音频按实时速度喂进来
     func beginSimulated() { lock.lock(); samples.removeAll(); lock.unlock(); simulated = true }
-    func feed(_ s: [Float]) { lock.lock(); samples.append(contentsOf: s); lock.unlock() }
+    func feed(_ s: [Float]) {
+        lock.lock(); samples.append(contentsOf: s); lock.unlock()
+        if let cb = onBuffer, let b = AVAudioPCMBuffer(pcmFormat: target, frameCapacity: AVAudioFrameCount(s.count)) {
+            b.frameLength = AVAudioFrameCount(s.count)
+            s.withUnsafeBufferPointer { b.floatChannelData![0].update(from: $0.baseAddress!, count: s.count) }
+            cb(b)
+        }
+    }
 
     func start(mic: String) -> Bool {
         let engine = AVAudioEngine()
@@ -132,6 +147,7 @@ final class Recorder {
         lock.lock()
         samples.append(contentsOf: UnsafeBufferPointer(start: ch[0], count: Int(out.frameLength)))
         lock.unlock()
+        onBuffer?(out)
     }
 
     var count: Int { lock.lock(); defer { lock.unlock() }; return samples.count }
@@ -221,7 +237,8 @@ func cleanTranscript(_ raw: String) -> String {
     let lines = raw.split(whereSeparator: \.isNewline)
         .map { $0.trimmingCharacters(in: .whitespaces) }
         .filter { l in !l.isEmpty && !hallucinations.contains { l.contains($0) } }
-    let text = lines.joined(separator: " ")
+    // whisper 常给短句、英文加上引号，口述里基本用不到，统一去掉
+    let text = lines.joined(separator: " ").filter { !"\"“”".contains($0) }
     // 紧挨中文的半角标点换成全角
     let map: [Character: Character] = [",": "，", "?": "？", "!": "！", ":": "：", ";": "；", ".": "。"]
     let chars = Array(text)
@@ -393,12 +410,98 @@ final class InlineDraft {
     func reset() { shown = "" }
 }
 
+// MARK: - 系统语音识别（草稿）
+
+/// 用 SFSpeechRecognizer 流式识别，给出一个字一个字的草稿；最后仍由 whisper 出准确版
+final class AppleDraft {
+    private var recognizer: SFSpeechRecognizer?
+    private var request: SFSpeechAudioBufferRecognitionRequest?
+    private var task: SFSpeechRecognitionTask?
+    private var session = 0
+    private var committed = ""
+    private var partial = ""
+    private var hints: [String] = []
+    var onText: ((String) -> Void)?
+    var text: String { joinText(committed, partial) }
+
+    /// 权限：第一次会弹窗，这一次先用 whisper 草稿
+    static func authorized() -> Bool {
+        switch SFSpeechRecognizer.authorizationStatus() {
+        case .authorized: return true
+        case .notDetermined:
+            log("请求语音识别权限……（这次草稿先用 whisper）")
+            SFSpeechRecognizer.requestAuthorization { s in log("语音识别权限: \(s == .authorized ? "已允许" : "未允许")") }
+            return false
+        default:
+            log("没有语音识别权限（系统设置 → 隐私与安全性 → 语音识别），草稿改用 whisper")
+            return false
+        }
+    }
+
+    func start(locale: String, hints: [String]) -> Bool {
+        guard let r = SFSpeechRecognizer(locale: Locale(identifier: locale)), r.isAvailable else {
+            log("系统语音识别不可用（\(locale)），草稿改用 whisper"); return false
+        }
+        recognizer = r
+        self.hints = hints
+        committed = ""; partial = ""
+        session += 1
+        log("草稿引擎: 系统语音识别（\(r.supportsOnDeviceRecognition ? "本机" : "联网")）")
+        begin()
+        return true
+    }
+
+    private func begin() {
+        guard let r = recognizer else { return }
+        let req = SFSpeechAudioBufferRecognitionRequest()
+        req.shouldReportPartialResults = true
+        req.addsPunctuation = true
+        if r.supportsOnDeviceRecognition { req.requiresOnDeviceRecognition = true }
+        req.contextualStrings = hints
+        request = req
+        let id = session
+        task = r.recognitionTask(with: req) { [weak self] result, error in
+            let s = result?.bestTranscription.formattedString
+            let final = result?.isFinal ?? (error != nil)
+            DispatchQueue.main.async { self?.update(s, final: final, id: id) }
+        }
+    }
+
+    private func update(_ s: String?, final: Bool, id: Int) {
+        guard id == session else { return }
+        if let s {
+            // 有时识别器在停顿后会从头开始新的一段：旧的那段先存下来
+            let common = zip(partial, s).prefix { $0 == $1 }.count
+            if !partial.isEmpty && s.count < partial.count / 2 && common < 2 {
+                committed = joinText(committed, partial)
+            }
+            partial = s
+        }
+        if final {
+            committed = joinText(committed, partial); partial = ""
+            if request != nil { begin() }  // 还在录音：接着识别
+        }
+        onText?(text)
+    }
+
+    func append(_ b: AVAudioPCMBuffer) { request?.append(b) }
+
+    func stop() {
+        session += 1
+        request?.endAudio(); request = nil
+        task?.cancel(); task = nil
+        recognizer = nil
+    }
+}
+
 // MARK: - 控制
 
 final class VoiceController {
     let recorder = Recorder()
     private let hud = PreviewHUD()
     private let draft = InlineDraft()
+    private let apple = AppleDraft()
+    private var appleActive = false
     /// 串行队列：所有识别排队执行，不同时抢 GPU
     private let work = DispatchQueue(label: "vibekeyd.whisper")
     private var w = WhisperSettings()
@@ -448,6 +551,23 @@ final class VoiceController {
     }
 
     private func startTimers(simulated: Bool) {
+        if w.live != "off" && w.draftEngine == "apple" && AppleDraft.authorized() {
+            let hints = ["Claude", "Claude Code", "Anthropic", "ChatGPT", "OpenAI", "Gemini", "GitHub", "benchmark",
+                         "model", "latency", "token", "prompt", "agent", "API", "LLM", "commit", "pull request"]
+                + w.replace.map { $0.1 }
+            if apple.start(locale: w.appleLocale, hints: Array(Set(hints))) {
+                appleActive = true
+                apple.onText = { [weak self] t in
+                    guard let self, self.appleActive, self.finalText == nil else { return }
+                    self.liveText = applyReplacements(t, self.w)
+                    if verbose { log("草稿: \(self.liveText)") }
+                    self.requestRender()
+                }
+                recorder.onBuffer = { [weak self] b in self?.apple.append(b) }
+                if w.live == "hud" { hud.set("🎙 正在听…") }
+                return  // 不需要断句和 whisper 预览
+            }
+        }
         if !simulated {
             vadTimer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in self?.scan() }
         }
@@ -512,6 +632,7 @@ final class VoiceController {
 
     /// 简单的能量断句：说过话之后静音超过 pauseMs，就把这一句的草稿定下来
     private func scan() {
+        guard !appleActive else { return }
         let n = recorder.count
         let pauseWindows = Int(w.pauseMs / 100)
         while scanPos + window <= n {
@@ -580,6 +701,8 @@ final class VoiceController {
         vadTimer?.invalidate(); vadTimer = nil
         previewTimer?.invalidate(); previewTimer = nil
         let all = recorder.stop()
+        recorder.onBuffer = nil
+        if appleActive { apple.stop(); appleActive = false }
         segGen += 1
         guard send else {
             sound("Funk"); log("已取消录音")
@@ -596,6 +719,8 @@ final class VoiceController {
             return
         }
         if w.live == "hud" { hud.set("⏳ " + (stable + liveText).ifEmpty("识别中…")) }
+        // 留一份最近一次的录音，方便排查识别问题（每次覆盖）
+        try? wavData(all).write(to: URL(fileURLWithPath: NSString(string: "~/Library/Application Support/vibekeyd/last.wav").expandingTildeInPath))
         let settings = w
         let t0 = Date()
         work.async {

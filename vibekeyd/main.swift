@@ -238,8 +238,9 @@ func tap(_ a: Action) {
 
 // MARK: - HID
 
-let configURL = FileManager.default.homeDirectoryForCurrentUser
-    .appendingPathComponent(".config/vibekey/config.json")
+// 调试时可用环境变量 VIBEKEY_CONFIG 指定另一个配置文件
+let configURL = ProcessInfo.processInfo.environment["VIBEKEY_CONFIG"].map { URL(fileURLWithPath: $0) }
+    ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".config/vibekey/config.json")
 let config = Config(path: configURL)
 var devices: [IOHIDDevice] = []
 var inputBuffers: [UnsafeMutablePointer<UInt8>] = []

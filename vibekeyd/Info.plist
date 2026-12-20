@@ -4,6 +4,7 @@
 <dict>
   <key>CFBundleIdentifier</key><string>com.local.vibekeyd</string>
   <key>CFBundleName</key><string>vibekeyd</string>
+  <key>NSSpeechRecognitionUsageDescription</key><string>vibekeyd 用系统语音识别在你说话时实时显示草稿，说完后再用本机 whisper 校正。</string>
   <key>NSMicrophoneUsageDescription</key><string>vibekeyd 在你按下 VibeKey 语音键时录音，交给本机的 whisper.cpp 识别成文字。</string>
 </dict>
 </plist>

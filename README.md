@@ -73,7 +73,7 @@ curl -L -o "$HOME/Library/Application Support/vibekeyd/models/ggml-large-v3-turb
 | 操作 | 效果 |
 |---|---|
 | 按一下语音键 | 「叮」开始录音（用 AU05 接收器上的麦克风） |
-| 说话中 | **草稿直接出现在输入框里**，约每秒更新（只改动变化的尾部） |
+| 说话中 | **草稿直接出现在输入框里**，用系统语音识别（和系统听写同一个引擎）一个字一个字地出 |
 | 再按一下 | 「啵」结束；对整段录音重新识别一次，约 1 秒后用**准确版替换草稿**（剪贴板原内容会恢复） |
 | 按住语音键说话（超过 1.5 秒），松手 | 同上（`whisper.hold_to_talk_seconds` 可调，0 = 关闭） |
 | 录音中按**确认** | 结束、粘贴，然后自动回车发送 |
@@ -81,6 +81,10 @@ curl -L -o "$HOME/Library/Application Support/vibekeyd/models/ggml-large-v3-turb
 
 注意：录音期间不要手动打字或移动光标，草稿是靠「退格 + 粘贴」维护的，光标位置变了会删错字。
 想要不碰输入框，把 `whisper.live` 改成 `"hud"`：草稿显示在屏幕上方的预览框里，说完后只粘贴准确版。
+
+第一次用会弹「语音识别」权限（系统设置 → 隐私与安全性 → 语音识别）；没给权限时草稿自动改用 whisper（约每秒刷新一次）。`whisper.draft_engine` 设成 `"whisper"` 可以强制用 whisper 出草稿。
+
+最近一次录音会存在 `~/Library/Application Support/vibekeyd/last.wav`（每次覆盖），识别出问题时可以用 `vibekeyd --transcribe` 复现。
 
 提高准确度：把你常说的英文术语、人名、项目名写进配置的 `whisper.prompt`，模型会倾向于这样拼写。
 还拼错的词用 `whisper.replace` 在识别后替换，例如 `{"Cloud Code": "Claude Code", "Chat GPT": "ChatGPT"}`
@@ -143,7 +147,7 @@ curl -L -o "$HOME/Library/Application Support/vibekeyd/models/ggml-large-v3-turb
   按住超过 `long_press_ms`（默认 600）就触发它。配了长按的键，短按的动作改成**松手时**发送；
   没配长按的键还是按下即发、可以按住。
 - `voice_mode`：`whisper` 本地识别；`keys` 语音键只发 `voice` 里的快捷键。
-- `whisper`：`model` 模型路径、`language`（`zh` / `en` / `auto`）、`prompt` 提示词、`mic` 麦克风名称（包含即可，找不到用系统默认）、`max_seconds` 单次最长录音（默认 120）、`replace` 识别后替换表、`hold_to_talk_seconds` 按住说话的判定时长（默认 1.5）、`live` 草稿显示方式（`inline` 输入框里 / `hud` 预览框 / `off` 不显示，默认 inline）、`preview_interval` 草稿刷新间隔秒数（默认 1）、`pause_ms` 草稿断句的停顿（默认 600，停顿前的句子草稿定下来不再反复识别）、`max_segment_seconds` 单句最长（默认 15）、`cli` whisper-cli 路径（默认自动找）。
+- `whisper`：`model` 模型路径、`language`（`zh` / `en` / `auto`）、`prompt` 提示词、`mic` 麦克风名称（包含即可，找不到用系统默认）、`max_seconds` 单次最长录音（默认 120）、`replace` 识别后替换表、`hold_to_talk_seconds` 按住说话的判定时长（默认 1.5）、`live` 草稿显示方式（`inline` 输入框里 / `hud` 预览框 / `off` 不显示，默认 inline）、`draft_engine` 草稿引擎（`apple` 系统语音识别 / `whisper`，默认 apple）、`apple_locale` 系统识别的语言（默认 `zh-CN`）、`preview_interval` whisper 草稿的刷新间隔秒数（默认 1）、`pause_ms` 草稿断句的停顿（默认 600，停顿前的句子草稿定下来不再反复识别）、`max_segment_seconds` 单句最长（默认 15）、`cli` whisper-cli 路径（默认自动找）。
 - 查某个应用的 bundle id：`osascript -e 'id of app "应用名"'`
 - 保存后**下一次按键时**自动重新加载，不用重启。
 
